@@ -4,7 +4,7 @@ const axios = require('axios');
 const http = require('http');
 
 // ==========================================
-// 1. الإعدادات والثوابت
+// 1. Configuration & Constants
 // ==========================================
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
@@ -23,74 +23,78 @@ const SOL_MINT = 'So11111111111111111111111111111111111111112';
 const JUPITER_PRICE_V2_URL = `https://api.jup.ag/price/v2?ids=${SOL_MINT}`;
 const JUPITER_PRICE_V3_URL = `https://api.jup.ag/price/v3?ids=${SOL_MINT}`;
 
-// معايير الفلترة
-const MIN_BUY_VOLUME_SOL = 60;              // الحد الأدنى لحجم الشراء خلال 3 دقائق
-const MOMENTUM_WINDOW_MS = 3 * 60 * 1000;   // نافذة 3 دقائق
-const MIN_UNIQUE_BUYERS = 20;               // الحد الأدنى لعدد المحافظ المشترية المختلفة
-const MAX_TOKEN_AGE_MINUTES = 45;           // الحد الأقصى لعمر العملة بالدقائق
-const MAX_GET_TX_AGE_MINUTES = 15;          // الحد الأقصى لعمر العملة لاستدعاء getTransaction
-const MAX_TOP10_PERCENT = 28;               // الحد الأقصى لنسبة أكبر 10 حاملين
+// Filter Thresholds
+const MIN_BUY_VOLUME_SOL = 60;
+const MOMENTUM_WINDOW_MS = 3 * 60 * 1000;
+const MIN_UNIQUE_BUYERS = 20;
+const MAX_TOKEN_AGE_MINUTES = 45;
+const MAX_GET_TX_AGE_MINUTES = 15;
+const MAX_TOP10_PERCENT = 28;
 
-// حدود Helius RPC Rate Limiter
-const HELIUS_MAX_RPS = 4;                   // الحد الأقصى: 4 طلبات في الثانية
-const HELIUS_MIN_INTERVAL_MS = 260;         // فاصل زمني يضمن عدم تجاوز 4 طلبات/ثانية
-const MAX_TX_QUEUE_BACKLOG = 25;            // سقف انتظار طلبات getTransaction لمنع تراكم الذاكرة
+// Multiplier Tracker Settings
+const MULTIPLIER_LEVELS = [1.5, 2, 3, 5, 10, 20, 50];
+const MULTIPLIER_TRACK_DURATION_MS = 3 * 60 * 60 * 1000; // 3 hours
 
-// إدارة الذاكرة وإعادة الاتصال
-const RECONNECT_DELAY_MS = 5000;            // إعادة الاتصال كل 5 ثوانٍ
-const CLEANUP_INTERVAL_MS = 10 * 60 * 1000; // تنظيف الذاكرة كل 10 دقائق
-const SUB_PRUNE_INTERVAL_MS = 2 * 60 * 1000;// إلغاء اشتراكات العملات المنتهية كل دقيقتين
-const MAX_TOKEN_RETENTION_MS = 60 * 60 * 1000; // حذف العملات الأقدم من ساعة
-const SECURITY_CHECK_COOLDOWN_MS = 15 * 1000;  // مهلة قبل إعادة فحص عملة مرفوضة أمنياً
-const MAX_HELIUS_SUBSCRIPTIONS = 900;          // سقف أمان أقل من حد Helius المجاني (1000 اشتراك)
+// Helius RPC Rate Limiter
+const HELIUS_MAX_RPS = 4;
+const HELIUS_MIN_INTERVAL_MS = 260;
+const MAX_TX_QUEUE_BACKLOG = 25;
 
-// معرّفات برامج سولانا ومميزّات أحداث Anchor (Discriminators)
+// Memory Management & Reconnect
+const RECONNECT_DELAY_MS = 5000;
+const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const SUB_PRUNE_INTERVAL_MS = 2 * 60 * 1000;
+const MAX_TOKEN_RETENTION_MS = 60 * 60 * 1000;
+const SECURITY_CHECK_COOLDOWN_MS = 15 * 1000;
+const MAX_HELIUS_SUBSCRIPTIONS = 900;
+
+// Solana Program IDs & Anchor Event Discriminators
 const PUMP_PROGRAM_ID = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P';
 const PUMPSWAP_PROGRAM_ID = 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA';
 const RAYDIUM_V4_PROGRAM_ID = '675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8';
 const RAYDIUM_CPMM_PROGRAM_ID = 'CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C';
 
 const ANCHOR_CPI_EVENT_DISC = Buffer.from('e445a52e51cb9a1d', 'hex');
-const PUMP_TRADE_EVENT_DISC = Buffer.from('bddb7fd34ee661ee', 'hex'); // Pump.fun TradeEvent
-const PUMPSWAP_BUY_EVENT_DISC = Buffer.from([103, 244, 82, 31, 44, 245, 119, 119]); // PumpSwap BuyEvent
-const PUMPSWAP_SELL_EVENT_DISC = Buffer.from([62, 47, 55, 10, 165, 3, 220, 42]);   // PumpSwap SellEvent
+const PUMP_TRADE_EVENT_DISC = Buffer.from('bddb7fd34ee661ee', 'hex');
+const PUMPSWAP_BUY_EVENT_DISC = Buffer.from([103, 244, 82, 31, 44, 245, 119, 119]);
+const PUMPSWAP_SELL_EVENT_DISC = Buffer.from([62, 47, 55, 10, 165, 3, 220, 42]);
 
-// برامج السيولة ومنصات التداول المعروفة على سولانا (لاستبعاد محافظ الـ LP والـ Bonding Curve)
 const KNOWN_DEX_PROGRAMS = new Set([
   PUMP_PROGRAM_ID,
   PUMPSWAP_PROGRAM_ID,
   RAYDIUM_V4_PROGRAM_ID,
   RAYDIUM_CPMM_PROGRAM_ID,
-  'CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK', // Raydium CLMM
-  'LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj', // Raydium LaunchLab
-  'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo', // Meteora DLMM
-  'Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB', // Meteora Pools
+  'CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK',
+  'LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj',
+  'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo',
+  'Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB',
 ]);
 
 const KNOWN_LP_AUTHORITIES = new Set([
-  '5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1', // Raydium Authority V4
-  '39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg', // Pump.fun Migration Authority
+  '5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1',
+  '39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg',
 ]);
 
-// مخازن البيانات في الذاكرة
-const tokens = new Map();        // mint -> بيانات العملة وصفقاتها
-const alertedTokens = new Set(); // Set لمنع تكرار التنبيه لأي عملة
-const pendingChecks = new Set(); // قفل لمنع الفحص المتزامن لنفس العملة
+// In-Memory Stores
+const tokens = new Map();
+const alertedTokens = new Set();
+const pendingChecks = new Set();
+const multiplierTracker = new Map(); // mint -> { messageId, symbol, initialMC, alertTime, lastMultiplier, pendingReply }
 
-// طابور Helius RPC Rate Limiter
+// Helius RPC Queue State
 const rpcQueue = [];
 let isProcessingRpcQueue = false;
 let lastRpcDispatchAt = 0;
 let rpcRateLimitCooldownUntil = 0;
 const recentRpcTimestamps = [];
 
-// إدارة اشتراكات Helius WebSocket
+// Helius WebSocket Subscriptions State
 let rpcReqId = 1;
-const pendingSubRequests = new Map(); // reqId -> mint
-const subIdToMint = new Map();        // heliusSubId -> mint
-const mintToSubId = new Map();        // mint -> heliusSubId
+const pendingSubRequests = new Map();
+const subIdToMint = new Map();
+const mintToSubId = new Map();
 
-// اتصالات WebSocket
+// WebSocket Instances
 let pumpWs = null;
 let pumpReconnectTimer = null;
 let pumpPingInterval = null;
@@ -99,11 +103,11 @@ let heliusWs = null;
 let heliusReconnectTimer = null;
 let heliusPingInterval = null;
 
-// كاش سعر SOL
+// SOL Price Cache
 let cachedSolPrice = { price: 0, updatedAt: 0 };
 
 // ==========================================
-// 2. دوال مساعدة (Base58, Formatting & Helpers)
+// 2. Helper Functions
 // ==========================================
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
@@ -154,6 +158,31 @@ function formatUsd(amount) {
   }
 }
 
+function formatMultiplierMc(amount) {
+  try {
+    if (!Number.isFinite(amount) || amount <= 0) return '0';
+    if (amount >= 1_000_000) return `${(amount / 1_000_000).toFixed(1)}M`;
+    if (amount >= 1_000) return `${(amount / 1_000).toFixed(1)}K`;
+    return `${amount.toFixed(0)}`;
+  } catch (err) {
+    return '0';
+  }
+}
+
+function formatElapsedTime(alertTime) {
+  try {
+    const totalMinutes = Math.max(0, Math.floor((Date.now() - alertTime) / 60000));
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    if (hours > 0) {
+      return `${hours}h:${minutes}m`;
+    }
+    return `${minutes}m`;
+  } catch (err) {
+    return '0m';
+  }
+}
+
 function sendPumpWsPayload(payload) {
   try {
     if (pumpWs && pumpWs.readyState === WebSocket.OPEN) {
@@ -178,11 +207,12 @@ function sendHeliusWsPayload(payload) {
 }
 
 // ==========================================
-// 3. إدارة اشتراكات Helius WebSocket (logsSubscribe)
+// 3. Helius WebSocket Subscription Management
 // ==========================================
 function subscribeMintOnHelius(mint) {
   try {
-    if (!mint || alertedTokens.has(mint)) return;
+    if (!mint) return;
+    if (alertedTokens.has(mint) && !multiplierTracker.has(mint)) return;
     if (mintToSubId.has(mint)) return;
 
     if (mintToSubId.size >= MAX_HELIUS_SUBSCRIPTIONS) {
@@ -232,8 +262,14 @@ function unsubscribeMintOnHelius(mint) {
 function evictOldestSubscription() {
   try {
     for (const [, mint] of subIdToMint.entries()) {
+      if (!multiplierTracker.has(mint)) {
+        unsubscribeMintOnHelius(mint);
+        return;
+      }
+    }
+    for (const [, mint] of subIdToMint.entries()) {
       unsubscribeMintOnHelius(mint);
-      break;
+      return;
     }
   } catch (err) {
     console.error('⚠️ Error in evictOldestSubscription:', err.message);
@@ -241,7 +277,7 @@ function evictOldestSubscription() {
 }
 
 // ==========================================
-// 4. جلب سعر عملة SOL بالدولار (Jupiter API)
+// 4. Jupiter SOL/USD Price Fetcher
 // ==========================================
 async function getSolPriceUsd() {
   try {
@@ -288,7 +324,7 @@ async function getSolPriceUsd() {
 }
 
 // ==========================================
-// 5. طابور Helius RPC (بحد أقصى 4 طلبات/ثانية) والتحليل الأمني
+// 5. Helius RPC Queue (Max 4 RPS) & Holder Security Analysis
 // ==========================================
 async function executeHeliusRpc(method, params) {
   try {
@@ -329,7 +365,6 @@ async function processRpcQueue() {
     while (rpcQueue.length > 0) {
       const now = Date.now();
 
-      // تنظيف الطوابع الزمنية الأقدم من ثانية واحدة
       while (recentRpcTimestamps.length > 0 && now - recentRpcTimestamps[0] >= 1000) {
         recentRpcTimestamps.shift();
       }
@@ -358,7 +393,6 @@ async function processRpcQueue() {
       const item = rpcQueue.shift();
       if (!item) continue;
 
-      // تخطي الطلبات التي لم تعد مؤهلة (مثل عملة تجاوزت 15 دقيقة أثناء الانتظار)
       if (typeof item.shouldExecute === 'function' && !item.shouldExecute()) {
         item.resolve(null);
         continue;
@@ -404,7 +438,6 @@ function heliusRpcCall(method, params, options = {}) {
         resolve,
       });
 
-      // ترتيب الطابور بحيث تتقدم فحوصات الأمان عالية الأولوية على getTransaction
       rpcQueue.sort((a, b) => b.priority - a.priority || a.enqueuedAt - b.enqueuedAt);
 
       processRpcQueue();
@@ -512,7 +545,7 @@ async function analyzeTopHolders(token) {
 }
 
 // ==========================================
-// 6. فك تشفير صفقات Pump.fun و PumpSwap محلياً من السجلات (Zero RPC!)
+// 6. Local Anchor Event Log Decoder (Zero RPC)
 // ==========================================
 function matchEventDiscriminator(buf, targetDisc) {
   try {
@@ -556,7 +589,7 @@ function decodeTradesFromLogs(logs, expectedMint) {
       const b64 = line.slice(14).trim();
       const buf = Buffer.from(b64, 'base64');
 
-      // 1) Pump.fun TradeEvent (bddb7fd34ee661ee)
+      // 1) Pump.fun TradeEvent
       const pumpOffset = matchEventDiscriminator(buf, PUMP_TRADE_EVENT_DISC);
       if (pumpOffset !== -1 && buf.length >= pumpOffset + 105) {
         const mint = encodeBase58(buf.subarray(pumpOffset, pumpOffset + 32));
@@ -586,7 +619,7 @@ function decodeTradesFromLogs(logs, expectedMint) {
         continue;
       }
 
-      // 2) PumpSwap BuyEvent ([103, 244, 82, 31, 44, 245, 119, 119])
+      // 2) PumpSwap BuyEvent
       const psBuyOffset = matchEventDiscriminator(buf, PUMPSWAP_BUY_EVENT_DISC);
       if (psBuyOffset !== -1 && buf.length >= psBuyOffset + 176) {
         const poolBaseReserves = buf.readBigUInt64LE(psBuyOffset + 40);
@@ -612,7 +645,7 @@ function decodeTradesFromLogs(logs, expectedMint) {
         continue;
       }
 
-      // 3) PumpSwap SellEvent (نلتقط وجود بيع عبر التوقيع فقط إذا كانت العملة متخرجة)
+      // 3) PumpSwap SellEvent
       const psSellOffset = matchEventDiscriminator(buf, PUMPSWAP_SELL_EVENT_DISC);
       if (psSellOffset !== -1) {
         touchesRaydiumOrPumpSwap = true;
@@ -629,7 +662,6 @@ function decodeTradesFromLogs(logs, expectedMint) {
   return { decodedTrades, hasUnparsedSwap };
 }
 
-// خطة احتياطية نادرة جداً لصفقات Raydium أو PumpSwap SellEvent على العملات المتخرجة النشطة (< 15 دقيقة فقط)
 async function inspectMigratedTransactionFallback(signature, token) {
   try {
     const isEligibleForGetTx = () => {
@@ -700,7 +732,7 @@ async function inspectMigratedTransactionFallback(signature, token) {
 }
 
 // ==========================================
-// 7. إرسال تنبيه تيليجرام بصيغة HTML
+// 7. Telegram Alerts & Multiplier Tracker
 // ==========================================
 async function sendTelegramAlert(data) {
   try {
@@ -749,7 +781,7 @@ async function sendTelegramAlert(data) {
     ].join('\n');
 
     const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
-    await axios.post(
+    const response = await axios.post(
       url,
       {
         chat_id: TELEGRAM_CHAT_ID,
@@ -760,19 +792,93 @@ async function sendTelegramAlert(data) {
       { timeout: 8000 }
     );
 
-    console.log(`✅ Telegram alert sent for token: ${token.symbol} (${mint})`);
-    return true;
+    const messageId = response?.data?.result?.message_id || null;
+    console.log(`✅ Telegram alert sent for token: ${token.symbol} (${mint}) [msg_id: ${messageId}]`);
+    return messageId;
   } catch (err) {
     console.error(
       '❌ Failed to send Telegram message:',
+      err.response?.data?.description || err.message
+    );
+    return null;
+  }
+}
+
+async function sendMultiplierReply(mint, tracker, multiplier, currentMC) {
+  try {
+    const elapsed = formatElapsedTime(tracker.alertTime);
+    const safeSymbol = escapeHtml(tracker.symbol || 'UNKNOWN');
+    const text = `$${safeSymbol} ${multiplier}x 💹 ${formatMultiplierMc(tracker.initialMC)} ↗️ ${formatMultiplierMc(currentMC)} in ${elapsed}`;
+
+    const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
+    await axios.post(
+      url,
+      {
+        chat_id: TELEGRAM_CHAT_ID,
+        text,
+        parse_mode: 'HTML',
+        reply_to_message_id: tracker.messageId,
+        allow_sending_without_reply: true,
+        disable_web_page_preview: true,
+      },
+      { timeout: 8000 }
+    );
+
+    console.log(`🚀 Multiplier alert sent: $${tracker.symbol} ${multiplier}x (${mint})`);
+    return true;
+  } catch (err) {
+    console.error(
+      `❌ Failed to send multiplier reply for $${tracker.symbol} (${mint}):`,
       err.response?.data?.description || err.message
     );
     return false;
   }
 }
 
+async function checkMultiplierProgress(token) {
+  const mint = token?.mint;
+  if (!mint) return;
+
+  const tracker = multiplierTracker.get(mint);
+  if (!tracker || tracker.pendingReply) return;
+
+  const now = Date.now();
+  if (now - tracker.alertTime >= MULTIPLIER_TRACK_DURATION_MS) {
+    multiplierTracker.delete(mint);
+    unsubscribeMintOnHelius(mint);
+    console.log(`⏹️ Multiplier tracking ended (3h limit) for $${tracker.symbol} (${mint})`);
+    return;
+  }
+
+  tracker.pendingReply = true;
+  try {
+    const solPriceUsd = await getSolPriceUsd();
+    if (solPriceUsd <= 0 || token.marketCapSol <= 0 || tracker.initialMC <= 0) return;
+
+    const currentMC = token.marketCapSol * solPriceUsd;
+
+    let targetLevel = null;
+    for (const level of MULTIPLIER_LEVELS) {
+      if (level > tracker.lastMultiplier && currentMC >= tracker.initialMC * level) {
+        targetLevel = level;
+      }
+    }
+
+    if (targetLevel === null) return;
+
+    const sent = await sendMultiplierReply(mint, tracker, targetLevel, currentMC);
+    if (sent) {
+      tracker.lastMultiplier = targetLevel;
+    }
+  } catch (err) {
+    console.error(`⚠️ Error in checkMultiplierProgress (${mint}):`, err.message);
+  } finally {
+    tracker.pendingReply = false;
+  }
+}
+
 // ==========================================
-// 8. تسجيل الصفقات ومحرك الفلترة
+// 8. Trade Recording & Filter Engine
 // ==========================================
 function calculateMarketCapSol(token) {
   try {
@@ -794,6 +900,14 @@ function recordTrade(token, trade) {
       token.marketCapSol = trade.marketCapSol;
     }
 
+    // If token is already alerted, only track live MC for multiplier alerts
+    if (alertedTokens.has(token.mint)) {
+      if (multiplierTracker.has(token.mint) && trade.marketCapSol > 0) {
+        checkMultiplierProgress(token);
+      }
+      return;
+    }
+
     if (trade.txType === 'sell' && token.dev && trade.trader === token.dev) {
       token.devSold = true;
     }
@@ -805,7 +919,7 @@ function recordTrade(token, trade) {
       timestamp: now,
     });
 
-    if (trade.txType === 'buy' && !alertedTokens.has(token.mint)) {
+    if (trade.txType === 'buy') {
       evaluateToken(token);
     }
   } catch (err) {
@@ -827,7 +941,6 @@ async function evaluateToken(token) {
       return;
     }
 
-    // الإبقاء فقط على صفقات آخر 3 دقائق
     token.trades = token.trades.filter((t) => now - t.timestamp <= MOMENTUM_WINDOW_MS);
 
     const recentBuys = token.trades.filter((t) => t.txType === 'buy' && t.solAmount > 0);
@@ -864,7 +977,7 @@ async function evaluateToken(token) {
     const mcSol = calculateMarketCapSol(token);
     const marketCapUsd = mcSol * solPriceUsd;
 
-    const sent = await sendTelegramAlert({
+    const messageId = await sendTelegramAlert({
       token,
       buyVolumeSol,
       buyCount: recentBuys.length,
@@ -874,9 +987,22 @@ async function evaluateToken(token) {
       holderAnalysis,
     });
 
-    if (sent) {
+    if (messageId) {
       alertedTokens.add(mint);
-      unsubscribeMintOnHelius(mint);
+      token.trades = [];
+
+      if (marketCapUsd > 0) {
+        multiplierTracker.set(mint, {
+          messageId,
+          symbol: token.symbol || 'UNKNOWN',
+          initialMC: marketCapUsd,
+          alertTime: Date.now(),
+          lastMultiplier: 1,
+          pendingReply: false,
+        });
+      } else {
+        unsubscribeMintOnHelius(mint);
+      }
     }
   } catch (err) {
     console.error(`⚠️ Error in evaluateToken (${mint}):`, err.message);
@@ -886,7 +1012,7 @@ async function evaluateToken(token) {
 }
 
 // ==========================================
-// 9. معالجة رسائل PumpPortal (الاكتشاف والتخرج فقط)
+// 9. PumpPortal Message Handlers (Discovery & Migration Only)
 // ==========================================
 function handleTokenCreate(data) {
   try {
@@ -944,7 +1070,10 @@ function handleTokenMigration(data) {
       const token = tokens.get(mint);
       token.migrated = true;
       token.pool = poolName;
-      if (!alertedTokens.has(mint) && (now - token.createdAt) / 60000 < MAX_TOKEN_AGE_MINUTES) {
+      if (
+        multiplierTracker.has(mint) ||
+        (!alertedTokens.has(mint) && (now - token.createdAt) / 60000 < MAX_TOKEN_AGE_MINUTES)
+      ) {
         subscribeMintOnHelius(mint);
       }
     } else {
@@ -997,7 +1126,7 @@ function handlePumpPortalMessage(rawMessage) {
 }
 
 // ==========================================
-// 10. معالجة رسائل Helius WebSocket (الصفقات اللحظية)
+// 10. Helius WebSocket Message Handler (Live Trades)
 // ==========================================
 function handleHeliusMessage(rawMessage) {
   try {
@@ -1022,7 +1151,8 @@ function handleHeliusMessage(rawMessage) {
       if (!mint) return;
 
       const token = tokens.get(mint);
-      if (!token || alertedTokens.has(mint)) {
+      const isTrackedForMultiplier = multiplierTracker.has(mint);
+      if (!token || (alertedTokens.has(mint) && !isTrackedForMultiplier)) {
         unsubscribeMintOnHelius(mint);
         return;
       }
@@ -1049,9 +1179,9 @@ function handleHeliusMessage(rawMessage) {
         hasUnparsedSwap &&
         token.migrated &&
         signature &&
+        !alertedTokens.has(mint) &&
         (Date.now() - token.createdAt) / (60 * 1000) < MAX_GET_TX_AGE_MINUTES
       ) {
-        // لا نستدعي getTransaction إلا للعملات المتخرجة النشطة (< 15 دقيقة فقط)
         inspectMigratedTransactionFallback(signature, token);
       }
     }
@@ -1061,7 +1191,7 @@ function handleHeliusMessage(rawMessage) {
 }
 
 // ==========================================
-// 11. إدارة الاتصال وإعادة الاتصال التلقائي (PumpPortal + Helius)
+// 11. WebSocket Connection & Auto-Reconnect
 // ==========================================
 function schedulePumpReconnect() {
   try {
@@ -1175,7 +1305,13 @@ function connectHeliusWs() {
 
         const now = Date.now();
         for (const [mint, token] of tokens.entries()) {
-          if (!alertedTokens.has(mint) && (now - token.createdAt) / 60000 < MAX_TOKEN_AGE_MINUTES) {
+          const tracker = multiplierTracker.get(mint);
+          const isTrackedForMultiplier =
+            tracker && now - tracker.alertTime < MULTIPLIER_TRACK_DURATION_MS;
+          const isActiveNewToken =
+            !alertedTokens.has(mint) && (now - token.createdAt) / 60000 < MAX_TOKEN_AGE_MINUTES;
+
+          if (isTrackedForMultiplier || isActiveNewToken) {
             subscribeMintOnHelius(mint);
           }
         }
@@ -1215,13 +1351,25 @@ function connectHeliusWs() {
 }
 
 // ==========================================
-// 12. تنظيف الذاكرة وإلغاء الاشتراكات المنتهية
+// 12. Memory Cleanup & Subscription Pruning
 // ==========================================
 function startMemoryCleanup() {
   setInterval(() => {
     try {
       const now = Date.now();
+
+      // Remove multiplier trackers older than 3 hours
+      for (const [mint, tracker] of multiplierTracker.entries()) {
+        if (now - tracker.alertTime >= MULTIPLIER_TRACK_DURATION_MS) {
+          multiplierTracker.delete(mint);
+          unsubscribeMintOnHelius(mint);
+          console.log(`⏹️ Multiplier tracking ended (3h limit) for $${tracker.symbol} (${mint})`);
+        }
+      }
+
+      // Unsubscribe inactive or expired tokens (> 45 min)
       for (const mint of mintToSubId.keys()) {
+        if (multiplierTracker.has(mint)) continue;
         const token = tokens.get(mint);
         if (!token || alertedTokens.has(mint) || (now - token.createdAt) / 60000 >= MAX_TOKEN_AGE_MINUTES) {
           unsubscribeMintOnHelius(mint);
@@ -1238,6 +1386,8 @@ function startMemoryCleanup() {
       let deletedCount = 0;
 
       for (const [mint, token] of tokens.entries()) {
+        if (multiplierTracker.has(mint)) continue;
+
         if (now - token.createdAt > MAX_TOKEN_RETENTION_MS) {
           unsubscribeMintOnHelius(mint);
           tokens.delete(mint);
@@ -1246,7 +1396,7 @@ function startMemoryCleanup() {
       }
 
       console.log(
-        `🧹 Memory cleanup: Removed ${deletedCount} expired tokens | Tracked: ${tokens.size} | Active Helius Subs: ${mintToSubId.size} | RPC Queue: ${rpcQueue.length} | Alerts Sent: ${alertedTokens.size}`
+        `🧹 Memory cleanup: Removed ${deletedCount} expired tokens | Tracked: ${tokens.size} | Multiplier Tracked: ${multiplierTracker.size} | Active Helius Subs: ${mintToSubId.size} | RPC Queue: ${rpcQueue.length} | Alerts Sent: ${alertedTokens.size}`
       );
     } catch (err) {
       console.error('⚠️ Error in memory cleanup:', err.message);
@@ -1255,7 +1405,7 @@ function startMemoryCleanup() {
 }
 
 // ==========================================
-// 13. حماية البوت من التوقف + خادم فحص الحالة للاستضافات السحابية
+// 13. Process Protection & Optional Health Server
 // ==========================================
 process.on('uncaughtException', (err) => {
   console.error('🛡️ Uncaught Exception caught:', err.message);
@@ -1273,6 +1423,7 @@ if (process.env.PORT) {
         JSON.stringify({
           status: 'ok',
           trackedTokens: tokens.size,
+          multiplierTracked: multiplierTracker.size,
           activeHeliusSubscriptions: mintToSubId.size,
           rpcQueueLength: rpcQueue.length,
           alertedCount: alertedTokens.size,
@@ -1289,7 +1440,7 @@ if (process.env.PORT) {
 }
 
 // ==========================================
-// 14. نقطة انطلاق البوت
+// 14. Start Bot
 // ==========================================
 async function startBot() {
   try {
