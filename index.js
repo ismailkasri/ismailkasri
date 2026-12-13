@@ -28,7 +28,13 @@ const MIN_BUY_VOLUME_SOL = 60;              // الحد الأدنى لحجم ا
 const MOMENTUM_WINDOW_MS = 3 * 60 * 1000;   // نافذة 3 دقائق
 const MIN_UNIQUE_BUYERS = 20;               // الحد الأدنى لعدد المحافظ المشترية المختلفة
 const MAX_TOKEN_AGE_MINUTES = 45;           // الحد الأقصى لعمر العملة بالدقائق
+const MAX_GET_TX_AGE_MINUTES = 15;          // الحد الأقصى لعمر العملة لاستدعاء getTransaction
 const MAX_TOP10_PERCENT = 28;               // الحد الأقصى لنسبة أكبر 10 حاملين
+
+// حدود Helius RPC Rate Limiter
+const HELIUS_MAX_RPS = 4;                   // الحد الأقصى: 4 طلبات في الثانية
+const HELIUS_MIN_INTERVAL_MS = 260;         // فاصل زمني يضمن عدم تجاوز 4 طلبات/ثانية
+const MAX_TX_QUEUE_BACKLOG = 25;            // سقف انتظار طلبات getTransaction لمنع تراكم الذاكرة
 
 // إدارة الذاكرة وإعادة الاتصال
 const RECONNECT_DELAY_MS = 5000;            // إعادة الاتصال كل 5 ثوانٍ
@@ -71,6 +77,13 @@ const tokens = new Map();        // mint -> بيانات العملة وصفقا
 const alertedTokens = new Set(); // Set لمنع تكرار التنبيه لأي عملة
 const pendingChecks = new Set(); // قفل لمنع الفحص المتزامن لنفس العملة
 
+// طابور Helius RPC Rate Limiter
+const rpcQueue = [];
+let isProcessingRpcQueue = false;
+let lastRpcDispatchAt = 0;
+let rpcRateLimitCooldownUntil = 0;
+const recentRpcTimestamps = [];
+
 // إدارة اشتراكات Helius WebSocket
 let rpcReqId = 1;
 const pendingSubRequests = new Map(); // reqId -> mint
@@ -93,6 +106,10 @@ let cachedSolPrice = { price: 0, updatedAt: 0 };
 // 2. دوال مساعدة (Base58, Formatting & Helpers)
 // ==========================================
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function encodeBase58(buffer) {
   try {
@@ -168,7 +185,6 @@ function subscribeMintOnHelius(mint) {
     if (!mint || alertedTokens.has(mint)) return;
     if (mintToSubId.has(mint)) return;
 
-    // إذا اقتربنا من حد 1000 اشتراك، نحذف أقدم اشتراك غير نشط لإفساح المجال
     if (mintToSubId.size >= MAX_HELIUS_SUBSCRIPTIONS) {
       evictOldestSubscription();
     }
@@ -215,8 +231,7 @@ function unsubscribeMintOnHelius(mint) {
 
 function evictOldestSubscription() {
   try {
-    // إزالة أقدم عملة مشتركة لتجنب تجاوز حد Helius (1000 اشتراك لكل اتصال)
-    for (const [subId, mint] of subIdToMint.entries()) {
+    for (const [, mint] of subIdToMint.entries()) {
       unsubscribeMintOnHelius(mint);
       break;
     }
@@ -273,9 +288,9 @@ async function getSolPriceUsd() {
 }
 
 // ==========================================
-// 5. استدعاءات Helius RPC والتحليل الأمني لحاملي العملة
+// 5. طابور Helius RPC (بحد أقصى 4 طلبات/ثانية) والتحليل الأمني
 // ==========================================
-async function heliusRpcCall(method, params) {
+async function executeHeliusRpc(method, params) {
   try {
     const response = await axios.post(
       HELIUS_RPC_URL,
@@ -296,16 +311,115 @@ async function heliusRpcCall(method, params) {
     }
     return response.data?.result;
   } catch (err) {
-    console.error(`⚠️ Helius RPC call failed (${method}):`, err.message);
+    if (err.response?.status === 429) {
+      rpcRateLimitCooldownUntil = Date.now() + 2000;
+      console.error(`⚠️ Helius RPC rate limited (429) on ${method}. Pausing queue for 2s...`);
+    } else {
+      console.error(`⚠️ Helius RPC call failed (${method}):`, err.message);
+    }
     return null;
   }
+}
+
+async function processRpcQueue() {
+  if (isProcessingRpcQueue) return;
+  isProcessingRpcQueue = true;
+
+  try {
+    while (rpcQueue.length > 0) {
+      const now = Date.now();
+
+      // تنظيف الطوابع الزمنية الأقدم من ثانية واحدة
+      while (recentRpcTimestamps.length > 0 && now - recentRpcTimestamps[0] >= 1000) {
+        recentRpcTimestamps.shift();
+      }
+
+      let waitMs = 0;
+
+      if (rpcRateLimitCooldownUntil > now) {
+        waitMs = Math.max(waitMs, rpcRateLimitCooldownUntil - now);
+      }
+
+      const elapsedSinceLast = now - lastRpcDispatchAt;
+      if (elapsedSinceLast < HELIUS_MIN_INTERVAL_MS) {
+        waitMs = Math.max(waitMs, HELIUS_MIN_INTERVAL_MS - elapsedSinceLast);
+      }
+
+      if (recentRpcTimestamps.length >= HELIUS_MAX_RPS) {
+        const windowResetWait = 1000 - (now - recentRpcTimestamps[0]) + 15;
+        waitMs = Math.max(waitMs, windowResetWait);
+      }
+
+      if (waitMs > 0) {
+        await sleep(waitMs);
+        continue;
+      }
+
+      const item = rpcQueue.shift();
+      if (!item) continue;
+
+      // تخطي الطلبات التي لم تعد مؤهلة (مثل عملة تجاوزت 15 دقيقة أثناء الانتظار)
+      if (typeof item.shouldExecute === 'function' && !item.shouldExecute()) {
+        item.resolve(null);
+        continue;
+      }
+
+      const dispatchTime = Date.now();
+      lastRpcDispatchAt = dispatchTime;
+      recentRpcTimestamps.push(dispatchTime);
+
+      executeHeliusRpc(item.method, item.params)
+        .then(item.resolve)
+        .catch(() => item.resolve(null));
+    }
+  } catch (err) {
+    console.error('⚠️ Error in Helius RPC queue processor:', err.message);
+  } finally {
+    isProcessingRpcQueue = false;
+    if (rpcQueue.length > 0) {
+      processRpcQueue();
+    }
+  }
+}
+
+function heliusRpcCall(method, params, options = {}) {
+  const { priority = 1, maxQueueForMethod = Infinity, shouldExecute = null } = options;
+
+  return new Promise((resolve) => {
+    try {
+      if (maxQueueForMethod < Infinity) {
+        const queuedCount = rpcQueue.filter((item) => item.method === method).length;
+        if (queuedCount >= maxQueueForMethod) {
+          resolve(null);
+          return;
+        }
+      }
+
+      rpcQueue.push({
+        method,
+        params,
+        priority,
+        enqueuedAt: Date.now(),
+        shouldExecute,
+        resolve,
+      });
+
+      // ترتيب الطابور بحيث تتقدم فحوصات الأمان عالية الأولوية على getTransaction
+      rpcQueue.sort((a, b) => b.priority - a.priority || a.enqueuedAt - b.enqueuedAt);
+
+      processRpcQueue();
+    } catch (err) {
+      console.error(`⚠️ Error enqueuing Helius RPC (${method}):`, err.message);
+      resolve(null);
+    }
+  });
 }
 
 async function analyzeTopHolders(token) {
   try {
     const [largestResult, supplyResult] = await Promise.all([
-      heliusRpcCall('getTokenLargestAccounts', [token.mint]),
-      heliusRpcCall('getTokenSupply', [token.mint]),
+      heliusRpcCall('getTokenLargestAccounts', [token.mint], { priority: 1 }),
+      heliusRpcCall('getTokenSupply', [token.mint], { priority: 1 }),
     ]);
 
     const accounts = largestResult?.value;
@@ -317,10 +431,11 @@ async function analyzeTopHolders(token) {
     const candidateAccounts = accounts.slice(0, 15);
     const tokenAccountAddresses = candidateAccounts.map((acc) => acc.address);
 
-    const tokenAccountsInfo = await heliusRpcCall('getMultipleAccounts', [
-      tokenAccountAddresses,
-      { encoding: 'jsonParsed' },
-    ]);
+    const tokenAccountsInfo = await heliusRpcCall(
+      'getMultipleAccounts',
+      [tokenAccountAddresses, { encoding: 'jsonParsed' }],
+      { priority: 1 }
+    );
 
     const parsedInfos = tokenAccountsInfo?.value || [];
     const ownerAddresses = [];
@@ -339,10 +454,11 @@ async function analyzeTopHolders(token) {
     const ownerProgramMap = new Map();
 
     if (uniqueOwners.length > 0) {
-      const ownersMeta = await heliusRpcCall('getMultipleAccounts', [
-        uniqueOwners,
-        { encoding: 'base64', dataSlice: { offset: 0, length: 0 } },
-      ]);
+      const ownersMeta = await heliusRpcCall(
+        'getMultipleAccounts',
+        [uniqueOwners, { encoding: 'base64', dataSlice: { offset: 0, length: 0 } }],
+        { priority: 1 }
+      );
       const metaValues = ownersMeta?.value || [];
       for (let i = 0; i < uniqueOwners.length; i++) {
         const programOwner = metaValues[i]?.owner || null;
@@ -513,13 +629,29 @@ function decodeTradesFromLogs(logs, expectedMint) {
   return { decodedTrades, hasUnparsedSwap };
 }
 
-// خطة احتياطية نادرة جداً لصفقات Raydium أو PumpSwap SellEvent على العملات المتخرجة فقط
+// خطة احتياطية نادرة جداً لصفقات Raydium أو PumpSwap SellEvent على العملات المتخرجة النشطة (< 15 دقيقة فقط)
 async function inspectMigratedTransactionFallback(signature, token) {
   try {
-    const tx = await heliusRpcCall('getTransaction', [
-      signature,
-      { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0, commitment: 'confirmed' },
-    ]);
+    const isEligibleForGetTx = () => {
+      if (!token || !token.migrated || alertedTokens.has(token.mint)) return false;
+      const ageMinutes = (Date.now() - token.createdAt) / (60 * 1000);
+      return ageMinutes < MAX_GET_TX_AGE_MINUTES;
+    };
+
+    if (!isEligibleForGetTx()) return;
+
+    const tx = await heliusRpcCall(
+      'getTransaction',
+      [
+        signature,
+        { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0, commitment: 'confirmed' },
+      ],
+      {
+        priority: 0,
+        maxQueueForMethod: MAX_TX_QUEUE_BACKLOG,
+        shouldExecute: isEligibleForGetTx,
+      }
+    );
 
     if (!tx || tx.meta?.err) return;
 
@@ -531,9 +663,8 @@ async function inspectMigratedTransactionFallback(signature, token) {
 
     const preSol = tx.meta?.preBalances?.[0] || 0;
     const postSol = tx.meta?.postBalances?.[0] || 0;
-    const solDiff = (preSol - postSol) / 1e9; // موجب يعني أن المتداول أنفق SOL (شراء)
+    const solDiff = (preSol - postSol) / 1e9;
 
-    // التحقق من تغيّر رصيد العملة للمتداول أو المطور
     const preTokens = tx.meta?.preTokenBalances || [];
     const postTokens = tx.meta?.postTokenBalances || [];
 
@@ -745,7 +876,6 @@ async function evaluateToken(token) {
 
     if (sent) {
       alertedTokens.add(mint);
-      // لا حاجة لمواصلة مراقبة العملة بعد إرسال التنبيه الوحيد عنها
       unsubscribeMintOnHelius(mint);
     }
   } catch (err) {
@@ -783,7 +913,6 @@ function handleTokenCreate(data) {
         lastSecurityCheckAt: 0,
       };
 
-      // تسجيل الشراء الابتدائي للمطور إن وجد ضمن حدث الإنشاء
       const initialSol = Number(data.solAmount) || 0;
       if (initialSol > 0 && data.traderPublicKey) {
         if (data.signature) newToken.seenSignatures.add(data.signature);
@@ -796,8 +925,6 @@ function handleTokenCreate(data) {
       }
 
       tokens.set(mint, newToken);
-
-      // مراقبة صفقات العملة مجاناً عبر Helius WebSocket
       subscribeMintOnHelius(mint);
     }
   } catch (err) {
@@ -876,7 +1003,6 @@ function handleHeliusMessage(rawMessage) {
   try {
     const msg = JSON.parse(rawMessage.toString());
 
-    // 1. الرد على طلب الاشتراك أو إلغاء الاشتراك
     if (msg.id && pendingSubRequests.has(msg.id)) {
       const mint = pendingSubRequests.get(msg.id);
       pendingSubRequests.delete(msg.id);
@@ -890,7 +1016,6 @@ function handleHeliusMessage(rawMessage) {
       return;
     }
 
-    // 2. إشعار logsNotification عند حدوث معاملة جديدة
     if (msg.method === 'logsNotification' && msg.params?.result?.value) {
       const subId = msg.params.subscription;
       const mint = subIdToMint.get(subId);
@@ -903,7 +1028,7 @@ function handleHeliusMessage(rawMessage) {
       }
 
       const { signature, err: txErr, logs } = msg.params.result.value;
-      if (txErr) return; // تجاهل المعاملات الفاشلة
+      if (txErr) return;
 
       if (signature) {
         if (token.seenSignatures.has(signature)) return;
@@ -920,8 +1045,13 @@ function handleHeliusMessage(rawMessage) {
         for (const trade of decodedTrades) {
           recordTrade(token, trade);
         }
-      } else if (hasUnparsedSwap && token.migrated && signature) {
-        // فحص احتياطي فقط للعملات المتخرجة على Raydium أو PumpSwap Sell
+      } else if (
+        hasUnparsedSwap &&
+        token.migrated &&
+        signature &&
+        (Date.now() - token.createdAt) / (60 * 1000) < MAX_GET_TX_AGE_MINUTES
+      ) {
+        // لا نستدعي getTransaction إلا للعملات المتخرجة النشطة (< 15 دقيقة فقط)
         inspectMigratedTransactionFallback(signature, token);
       }
     }
@@ -1032,7 +1162,6 @@ function connectHeliusWs() {
       heliusWs = null;
     }
 
-    // تصفير خرائط الاشتراكات القديمة عند إعادة الاتصال
     pendingSubRequests.clear();
     subIdToMint.clear();
     mintToSubId.clear();
@@ -1044,7 +1173,6 @@ function connectHeliusWs() {
       try {
         console.log('🟢 Connected successfully to Helius WebSocket');
 
-        // إعادة الاشتراك في العملات النشطة التي لم تتجاوز 45 دقيقة
         const now = Date.now();
         for (const [mint, token] of tokens.entries()) {
           if (!alertedTokens.has(mint) && (now - token.createdAt) / 60000 < MAX_TOKEN_AGE_MINUTES) {
@@ -1052,7 +1180,6 @@ function connectHeliusWs() {
           }
         }
 
-        // إرسال Ping كل 45 ثانية لمنع مؤقت الخمول في Helius (10 دقائق)
         if (heliusPingInterval) clearInterval(heliusPingInterval);
         heliusPingInterval = setInterval(() => {
           try {
@@ -1091,7 +1218,6 @@ function connectHeliusWs() {
 // 12. تنظيف الذاكرة وإلغاء الاشتراكات المنتهية
 // ==========================================
 function startMemoryCleanup() {
-  // إلغاء اشتراكات Helius للعملات التي تجاوزت 45 دقيقة كل دقيقتين لتوفير الحد المجاني
   setInterval(() => {
     try {
       const now = Date.now();
@@ -1106,7 +1232,6 @@ function startMemoryCleanup() {
     }
   }, SUB_PRUNE_INTERVAL_MS);
 
-  // تنظيف الذاكرة الكامل كل 10 دقائق للعملات الأقدم من ساعة
   setInterval(() => {
     try {
       const now = Date.now();
@@ -1121,7 +1246,7 @@ function startMemoryCleanup() {
       }
 
       console.log(
-        `🧹 Memory cleanup: Removed ${deletedCount} expired tokens | Tracked: ${tokens.size} | Active Helius Subs: ${mintToSubId.size} | Alerts Sent: ${alertedTokens.size}`
+        `🧹 Memory cleanup: Removed ${deletedCount} expired tokens | Tracked: ${tokens.size} | Active Helius Subs: ${mintToSubId.size} | RPC Queue: ${rpcQueue.length} | Alerts Sent: ${alertedTokens.size}`
       );
     } catch (err) {
       console.error('⚠️ Error in memory cleanup:', err.message);
@@ -1149,6 +1274,7 @@ if (process.env.PORT) {
           status: 'ok',
           trackedTokens: tokens.size,
           activeHeliusSubscriptions: mintToSubId.size,
+          rpcQueueLength: rpcQueue.length,
           alertedCount: alertedTokens.size,
           uptimeSeconds: Math.floor(process.uptime()),
         })
