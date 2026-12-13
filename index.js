@@ -11,7 +11,7 @@ const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const HELIUS_API_KEY = process.env.HELIUS_API_KEY;
 
 if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || !HELIUS_API_KEY) {
-  console.error('❌ خطأ: تأكد من ضبط المتغيرات البيئية: TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID و HELIUS_API_KEY');
+  console.error('❌ Error: Missing required environment variables: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, HELIUS_API_KEY');
   process.exit(1);
 }
 
@@ -143,7 +143,7 @@ function sendPumpWsPayload(payload) {
       pumpWs.send(JSON.stringify(payload));
     }
   } catch (err) {
-    console.error('⚠️ خطأ أثناء إرسال رسالة إلى PumpPortal:', err.message);
+    console.error('⚠️ Error sending message to PumpPortal:', err.message);
   }
 }
 
@@ -155,7 +155,7 @@ function sendHeliusWsPayload(payload) {
     }
     return false;
   } catch (err) {
-    console.error('⚠️ خطأ أثناء إرسال رسالة إلى Helius WebSocket:', err.message);
+    console.error('⚠️ Error sending message to Helius WebSocket:', err.message);
     return false;
   }
 }
@@ -190,7 +190,7 @@ function subscribeMintOnHelius(mint) {
       pendingSubRequests.delete(id);
     }
   } catch (err) {
-    console.error(`⚠️ خطأ في subscribeMintOnHelius (${mint}):`, err.message);
+    console.error(`⚠️ Error in subscribeMintOnHelius (${mint}):`, err.message);
   }
 }
 
@@ -209,7 +209,7 @@ function unsubscribeMintOnHelius(mint) {
       params: [subId],
     });
   } catch (err) {
-    console.error(`⚠️ خطأ في unsubscribeMintOnHelius (${mint}):`, err.message);
+    console.error(`⚠️ Error in unsubscribeMintOnHelius (${mint}):`, err.message);
   }
 }
 
@@ -221,7 +221,7 @@ function evictOldestSubscription() {
       break;
     }
   } catch (err) {
-    console.error('⚠️ خطأ في evictOldestSubscription:', err.message);
+    console.error('⚠️ Error in evictOldestSubscription:', err.message);
   }
 }
 
@@ -267,7 +267,7 @@ async function getSolPriceUsd() {
 
     return cachedSolPrice.price || 0;
   } catch (err) {
-    console.error('⚠️ خطأ غير متوقع في getSolPriceUsd:', err.message);
+    console.error('⚠️ Unexpected error in getSolPriceUsd:', err.message);
     return cachedSolPrice.price || 0;
   }
 }
@@ -296,7 +296,7 @@ async function heliusRpcCall(method, params) {
     }
     return response.data?.result;
   } catch (err) {
-    console.error(`⚠️ فشل استدعاء Helius RPC (${method}):`, err.message);
+    console.error(`⚠️ Helius RPC call failed (${method}):`, err.message);
     return null;
   }
 }
@@ -390,7 +390,7 @@ async function analyzeTopHolders(token) {
       holders: realHolders,
     };
   } catch (err) {
-    console.error(`⚠️ خطأ في analyzeTopHolders للعملة ${token.mint}:`, err.message);
+    console.error(`⚠️ Error in analyzeTopHolders for ${token.mint}:`, err.message);
     return null;
   }
 }
@@ -507,7 +507,7 @@ function decodeTradesFromLogs(logs, expectedMint) {
       hasUnparsedSwap = true;
     }
   } catch (err) {
-    console.error('⚠️ خطأ في decodeTradesFromLogs:', err.message);
+    console.error('⚠️ Error in decodeTradesFromLogs:', err.message);
   }
 
   return { decodedTrades, hasUnparsedSwap };
@@ -564,7 +564,7 @@ async function inspectMigratedTransactionFallback(signature, token) {
       });
     }
   } catch (err) {
-    console.error(`⚠️ خطأ في inspectMigratedTransactionFallback (${signature}):`, err.message);
+    console.error(`⚠️ Error in inspectMigratedTransactionFallback (${signature}):`, err.message);
   }
 }
 
@@ -595,22 +595,22 @@ async function sendTelegramAlert(data) {
       .join(' | ');
 
     const message = [
-      `🚨 <b>تنبيه زخم قوي: ${safeName} ($${safeSymbol})</b>`,
+      `🚨 <b>STRONG MOMENTUM ALERT: ${safeName} ($${safeSymbol})</b>`,
       `📌 <i>${stageBadge}</i>`,
       ``,
-      `💰 <b>حجم الشراء (آخر 3 دقائق):</b> <code>${buyVolumeSol.toFixed(2)} SOL</code>`,
-      `📊 <b>عدد صفقات الشراء:</b> <code>${buyCount}</code> | 👛 <b>المحافظ:</b> <code>${uniqueBuyersCount}</code>`,
-      `💎 <b>القيمة السوقية (MC):</b> <code>${formatUsd(marketCapUsd)}</code>`,
-      `⏱ <b>عمر العملة:</b> <code>${ageMinutes.toFixed(1)} دقيقة</code>`,
+      `💰 <b>Buy Volume (Last 3m):</b> <code>${buyVolumeSol.toFixed(2)} SOL</code>`,
+      `📊 <b>Buy Txs:</b> <code>${buyCount}</code> | 👛 <b>Unique Buyers:</b> <code>${uniqueBuyersCount}</code>`,
+      `💎 <b>Market Cap (MC):</b> <code>${formatUsd(marketCapUsd)}</code>`,
+      `⏱ <b>Token Age:</b> <code>${ageMinutes.toFixed(1)} min</code>`,
       ``,
-      `🛡 <b>أكبر 10 حاملين (Top 10):</b> <code>${holderAnalysis.top10Percent.toFixed(2)}%</code>`,
-      `└ <i>التفصيل:</i> <code>${topHoldersDetails || 'غير متاح'}</code>`,
-      `👨‍💻 <b>حالة المطور (Dev):</b> ${devStatus}`,
+      `🛡 <b>Top 10 Holders:</b> <code>${holderAnalysis.top10Percent.toFixed(2)}%</code>`,
+      `└ <i>Breakdown:</i> <code>${topHoldersDetails || 'N/A'}</code>`,
+      `👨‍💻 <b>Dev Status:</b> ${devStatus}`,
       ``,
-      `📋 <b>عنوان العقد (CA):</b>`,
+      `📋 <b>Contract Address (CA):</b>`,
       `<code>${mint}</code>`,
       ``,
-      `🔗 <b>روابط سريعة:</b>`,
+      `🔗 <b>Quick Links:</b>`,
       `<a href="https://pump.fun/coin/${mint}">Pump.fun</a> • ` +
         `<a href="https://photon-sol.tinyastro.io/en/lp/${mint}">Photon</a> • ` +
         `<a href="https://gmgn.ai/sol/token/${mint}">GMGN</a> • ` +
@@ -629,11 +629,11 @@ async function sendTelegramAlert(data) {
       { timeout: 8000 }
     );
 
-    console.log(`✅ تم إرسال تنبيه تيليجرام للعملة: ${token.symbol} (${mint})`);
+    console.log(`✅ Telegram alert sent for token: ${token.symbol} (${mint})`);
     return true;
   } catch (err) {
     console.error(
-      '❌ فشل إرسال رسالة تيليجرام:',
+      '❌ Failed to send Telegram message:',
       err.response?.data?.description || err.message
     );
     return false;
@@ -678,7 +678,7 @@ function recordTrade(token, trade) {
       evaluateToken(token);
     }
   } catch (err) {
-    console.error('⚠️ خطأ في recordTrade:', err.message);
+    console.error('⚠️ Error in recordTrade:', err.message);
   }
 }
 
@@ -717,13 +717,13 @@ async function evaluateToken(token) {
     ]);
 
     if (!holderAnalysis) {
-      console.log(`⚠️ تم تخطي ${token.symbol} (${mint}): تعذر جلب بيانات أكبر الحاملين`);
+      console.log(`⚠️ Skipped ${token.symbol} (${mint}): Unable to fetch top holders data`);
       return;
     }
 
     if (holderAnalysis.top10Percent > MAX_TOP10_PERCENT) {
       console.log(
-        `🚫 مرفوض أمنياً ${token.symbol} (${mint}): نسبة Top 10 = ${holderAnalysis.top10Percent.toFixed(2)}% (> ${MAX_TOP10_PERCENT}%)`
+        `🚫 Security rejected ${token.symbol} (${mint}): Top 10 = ${holderAnalysis.top10Percent.toFixed(2)}% (> ${MAX_TOP10_PERCENT}%)`
       );
       return;
     }
@@ -749,7 +749,7 @@ async function evaluateToken(token) {
       unsubscribeMintOnHelius(mint);
     }
   } catch (err) {
-    console.error(`⚠️ خطأ في evaluateToken (${mint}):`, err.message);
+    console.error(`⚠️ Error in evaluateToken (${mint}):`, err.message);
   } finally {
     pendingChecks.delete(mint);
   }
@@ -801,7 +801,7 @@ function handleTokenCreate(data) {
       subscribeMintOnHelius(mint);
     }
   } catch (err) {
-    console.error('⚠️ خطأ في handleTokenCreate:', err.message);
+    console.error('⚠️ Error in handleTokenCreate:', err.message);
   }
 }
 
@@ -842,7 +842,7 @@ function handleTokenMigration(data) {
       subscribeMintOnHelius(mint);
     }
   } catch (err) {
-    console.error('⚠️ خطأ في handleTokenMigration:', err.message);
+    console.error('⚠️ Error in handleTokenMigration:', err.message);
   }
 }
 
@@ -855,7 +855,7 @@ function handlePumpPortalMessage(rawMessage) {
       return;
     }
     if (data.errors) {
-      console.warn('⚠️ تحذير من PumpPortal:', JSON.stringify(data.errors));
+      console.warn('⚠️ PumpPortal warning:', JSON.stringify(data.errors));
       return;
     }
 
@@ -865,7 +865,7 @@ function handlePumpPortalMessage(rawMessage) {
       handleTokenMigration(data);
     }
   } catch (err) {
-    console.error('⚠️ خطأ في قراءة رسالة PumpPortal:', err.message);
+    console.error('⚠️ Error parsing PumpPortal message:', err.message);
   }
 }
 
@@ -885,7 +885,7 @@ function handleHeliusMessage(rawMessage) {
         subIdToMint.set(msg.result, mint);
         mintToSubId.set(mint, msg.result);
       } else if (msg.error) {
-        console.warn(`⚠️ فشل اشتراك Helius للعملة ${mint}:`, msg.error.message);
+        console.warn(`⚠️ Helius subscription failed for ${mint}:`, msg.error.message);
       }
       return;
     }
@@ -926,7 +926,7 @@ function handleHeliusMessage(rawMessage) {
       }
     }
   } catch (err) {
-    console.error('⚠️ خطأ في handleHeliusMessage:', err.message);
+    console.error('⚠️ Error in handleHeliusMessage:', err.message);
   }
 }
 
@@ -941,13 +941,13 @@ function schedulePumpReconnect() {
     }
     if (pumpReconnectTimer) return;
 
-    console.log(`🔄 إعادة الاتصال بـ PumpPortal خلال ${RECONNECT_DELAY_MS / 1000} ثوانٍ...`);
+    console.log(`🔄 Reconnecting to PumpPortal in ${RECONNECT_DELAY_MS / 1000}s...`);
     pumpReconnectTimer = setTimeout(() => {
       pumpReconnectTimer = null;
       connectPumpPortalWs();
     }, RECONNECT_DELAY_MS);
   } catch (err) {
-    console.error('⚠️ خطأ في schedulePumpReconnect:', err.message);
+    console.error('⚠️ Error in schedulePumpReconnect:', err.message);
   }
 }
 
@@ -961,12 +961,12 @@ function connectPumpPortalWs() {
       pumpWs = null;
     }
 
-    console.log('🔌 جارٍ الاتصال بـ PumpPortal (للاكتشاف والتخرج فقط)...');
+    console.log('🔌 Connecting to PumpPortal (Discovery & Migration only)...');
     pumpWs = new WebSocket(PUMP_WS_URL);
 
     pumpWs.on('open', () => {
       try {
-        console.log('🟢 تم الاتصال بنجاح بـ PumpPortal WebSocket');
+        console.log('🟢 Connected successfully to PumpPortal WebSocket');
         sendPumpWsPayload({ method: 'subscribeNewToken' });
         sendPumpWsPayload({ method: 'subscribeMigration' });
 
@@ -979,19 +979,19 @@ function connectPumpPortalWs() {
           } catch (_) {}
         }, 45000);
       } catch (err) {
-        console.error('⚠️ خطأ في حدث open لـ PumpPortal:', err.message);
+        console.error('⚠️ Error in PumpPortal open handler:', err.message);
       }
     });
 
     pumpWs.on('message', handlePumpPortalMessage);
 
     pumpWs.on('close', (code) => {
-      console.warn(`🔴 انقطع اتصال PumpPortal (Code: ${code})`);
+      console.warn(`🔴 PumpPortal WebSocket closed (Code: ${code})`);
       schedulePumpReconnect();
     });
 
     pumpWs.on('error', (err) => {
-      console.error('❌ خطأ في PumpPortal WebSocket:', err.message);
+      console.error('❌ PumpPortal WebSocket error:', err.message);
       try {
         pumpWs.close();
       } catch (_) {
@@ -999,7 +999,7 @@ function connectPumpPortalWs() {
       }
     });
   } catch (err) {
-    console.error('❌ فشل إنشاء اتصال PumpPortal WebSocket:', err.message);
+    console.error('❌ Failed to initialize PumpPortal WebSocket:', err.message);
     schedulePumpReconnect();
   }
 }
@@ -1012,13 +1012,13 @@ function scheduleHeliusReconnect() {
     }
     if (heliusReconnectTimer) return;
 
-    console.log(`🔄 إعادة الاتصال بـ Helius WebSocket خلال ${RECONNECT_DELAY_MS / 1000} ثوانٍ...`);
+    console.log(`🔄 Reconnecting to Helius WebSocket in ${RECONNECT_DELAY_MS / 1000}s...`);
     heliusReconnectTimer = setTimeout(() => {
       heliusReconnectTimer = null;
       connectHeliusWs();
     }, RECONNECT_DELAY_MS);
   } catch (err) {
-    console.error('⚠️ خطأ في scheduleHeliusReconnect:', err.message);
+    console.error('⚠️ Error in scheduleHeliusReconnect:', err.message);
   }
 }
 
@@ -1037,12 +1037,12 @@ function connectHeliusWs() {
     subIdToMint.clear();
     mintToSubId.clear();
 
-    console.log('🔌 جارٍ الاتصال بـ Helius WebSocket لمراقبة الصفقات...');
+    console.log('🔌 Connecting to Helius WebSocket for trade monitoring...');
     heliusWs = new WebSocket(HELIUS_WS_URL);
 
     heliusWs.on('open', () => {
       try {
-        console.log('🟢 تم الاتصال بنجاح بـ Helius WebSocket');
+        console.log('🟢 Connected successfully to Helius WebSocket');
 
         // إعادة الاشتراك في العملات النشطة التي لم تتجاوز 45 دقيقة
         const now = Date.now();
@@ -1062,19 +1062,19 @@ function connectHeliusWs() {
           } catch (_) {}
         }, 45000);
       } catch (err) {
-        console.error('⚠️ خطأ في حدث open لـ Helius:', err.message);
+        console.error('⚠️ Error in Helius open handler:', err.message);
       }
     });
 
     heliusWs.on('message', handleHeliusMessage);
 
     heliusWs.on('close', (code) => {
-      console.warn(`🔴 انقطع اتصال Helius WebSocket (Code: ${code})`);
+      console.warn(`🔴 Helius WebSocket closed (Code: ${code})`);
       scheduleHeliusReconnect();
     });
 
     heliusWs.on('error', (err) => {
-      console.error('❌ خطأ في Helius WebSocket:', err.message);
+      console.error('❌ Helius WebSocket error:', err.message);
       try {
         heliusWs.close();
       } catch (_) {
@@ -1082,7 +1082,7 @@ function connectHeliusWs() {
       }
     });
   } catch (err) {
-    console.error('❌ فشل إنشاء اتصال Helius WebSocket:', err.message);
+    console.error('❌ Failed to initialize Helius WebSocket:', err.message);
     scheduleHeliusReconnect();
   }
 }
@@ -1102,7 +1102,7 @@ function startMemoryCleanup() {
         }
       }
     } catch (err) {
-      console.error('⚠️ خطأ أثناء تقليم الاشتراكات:', err.message);
+      console.error('⚠️ Error pruning expired subscriptions:', err.message);
     }
   }, SUB_PRUNE_INTERVAL_MS);
 
@@ -1121,10 +1121,10 @@ function startMemoryCleanup() {
       }
 
       console.log(
-        `🧹 تنظيف الذاكرة: حُذف ${deletedCount} عملة | المراقَبة: ${tokens.size} | اشتراكات Helius النشطة: ${mintToSubId.size} | التنبيهات: ${alertedTokens.size}`
+        `🧹 Memory cleanup: Removed ${deletedCount} expired tokens | Tracked: ${tokens.size} | Active Helius Subs: ${mintToSubId.size} | Alerts Sent: ${alertedTokens.size}`
       );
     } catch (err) {
-      console.error('⚠️ خطأ في دالة تنظيف الذاكرة:', err.message);
+      console.error('⚠️ Error in memory cleanup:', err.message);
     }
   }, CLEANUP_INTERVAL_MS);
 }
@@ -1133,11 +1133,11 @@ function startMemoryCleanup() {
 // 13. حماية البوت من التوقف + خادم فحص الحالة للاستضافات السحابية
 // ==========================================
 process.on('uncaughtException', (err) => {
-  console.error('🛡️ تم التقاط استثناء غير متوقع (uncaughtException):', err.message);
+  console.error('🛡️ Uncaught Exception caught:', err.message);
 });
 
 process.on('unhandledRejection', (reason) => {
-  console.error('🛡️ تم التقاط وعد مرفوض (unhandledRejection):', reason);
+  console.error('🛡️ Unhandled Rejection caught:', reason);
 });
 
 if (process.env.PORT) {
@@ -1155,10 +1155,10 @@ if (process.env.PORT) {
       );
     });
     server.listen(process.env.PORT, () => {
-      console.log(`🌐 خادم فحص الحالة يعمل على المنفذ ${process.env.PORT}`);
+      console.log(`🌐 Health check server listening on port ${process.env.PORT}`);
     });
   } catch (err) {
-    console.error('⚠️ تعذر تشغيل خادم فحص الحالة:', err.message);
+    console.error('⚠️ Unable to start health check server:', err.message);
   }
 }
 
@@ -1167,13 +1167,13 @@ if (process.env.PORT) {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 جارٍ تشغيل البوت (PumpPortal للاكتشاف + Helius WebSocket للصفقات)...');
+    console.log('🚀 Starting bot (PumpPortal Discovery + Helius WebSocket Trades)...');
     await getSolPriceUsd();
     startMemoryCleanup();
     connectHeliusWs();
     connectPumpPortalWs();
   } catch (err) {
-    console.error('❌ خطأ في بدء التشغيل:', err.message);
+    console.error('❌ Startup error:', err.message);
   }
 }
 
