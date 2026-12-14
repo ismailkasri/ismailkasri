@@ -24,18 +24,18 @@ const SOL_MINT = 'So11111111111111111111111111111111111111112';
 const JUPITER_PRICE_V2_BASE_URL = 'https://api.jup.ag/price/v2';
 const JUPITER_PRICE_V3_BASE_URL = 'https://api.jup.ag/price/v3';
 
-// Sniper Economy Filter Thresholds
-const MOMENTUM_WINDOW_MS = 3 * 60 * 1000;        // 3-minute window
-const PREFILTER_MIN_BUY_TXS = 15;                // Trigger getTransaction at >= 15 buys in 3m
-const MIN_EXACT_BUY_VOLUME_SOL = 18;             // Verified volume > 18 SOL
-const MIN_UNIQUE_BUYERS = 15;                    // Unique buyers >= 15 wallets
-const MAX_TOP10_PERCENT = 25;                    // Top 10 holders <= 25%
-const MAX_TOKEN_AGE_MINUTES = 45;                // Max token age to consider
+// Top 1 of 8 Batch & Safety Filter Thresholds
+const MOMENTUM_WINDOW_MS = 3 * 60 * 1000;         // 3-minute sliding window
+const PREFILTER_MIN_BUY_TXS = 15;                 // Candidate threshold: >= 15 buys in 3m
+const MIN_UNIQUE_BUYERS = 15;                     // Safety filter: >= 15 unique wallets
+const MAX_TOP10_PERCENT = 25;                     // Safety filter: Top 10 < 25%
+const MAX_TOKEN_AGE_MINUTES = 45;                 // Max token age to evaluate
 
-// Sleep & Cycle Limits (Strict Helius Credit Saving)
-const HARD_PAUSE_DURATION_MS = 20 * 60 * 1000;   // 20 minutes hard sleep after an alert
-const CYCLE_REST_DURATION_MS = 5 * 60 * 1000;    // 5 minutes rest after 10 failed checks
-const MAX_CYCLE_CHECKS = 10;                     // Max 10 candidate coins inspected per cycle
+// Batch & Sleep Timers
+const MAX_BATCH_CHECKS = 8;                       // Inspect up to 8 candidate coins per batch
+const BATCH_MAX_DURATION_MS = 5 * 60 * 1000;      // Max 5 minutes per batch cycle
+const HARD_PAUSE_DURATION_MS = 20 * 60 * 1000;    // 20 minutes hard sleep after sending winner
+const BATCH_REST_DURATION_MS = 3 * 60 * 1000;     // 3 minutes rest if 0 candidates pass safety
 
 // Multiplier Tracker Settings (100% Free Jupiter API)
 const MULTIPLIER_LEVELS = [1.5, 2, 3, 5, 8, 10, 15, 20, 50];
@@ -81,15 +81,22 @@ const KNOWN_LP_AUTHORITIES = new Set([
   '39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg',
 ]);
 
-// In-Memory Stores & State
+// In-Memory Stores & Batch State
 const tokens = new Map();
 const alertedTokens = new Set();
-const trackedTokens = new Map();      // Multiplier tracker (active even when sleeping)
-const cycleCheckedMints = new Set();  // Up to 10 candidate coins per cycle
+const trackedTokens = new Map();        // Multiplier tracker (runs continuously)
+
+const batchCheckedMints = new Set();    // Inspected candidate mints in current batch (max 8)
+const batchQualifiedCandidates = [];    // Qualified candidates competing for Top 1 SOL volume
+
+let batchStartedAt = 0;
+let batchTimeoutTimer = null;
+let batchDeadlineReached = false;
+let isFinalizingBatch = false;
 
 let isSleeping = false;
 let sleepUntil = 0;
-let sleepReason = 'none';             // 'alert_pause_20m' | 'cycle_rest_5m' | 'none'
+let sleepReason = 'none';               // 'alert_pause_20m' | 'batch_rest_3m' | 'none'
 let sleepTimer = null;
 
 let isInspectingToken = false;
@@ -132,6 +139,12 @@ function sleep(ms) {
 function getSleepRemainingMinutes() {
   if (!isSleeping || sleepUntil <= Date.now()) return 0;
   return Number(((sleepUntil - Date.now()) / 60000).toFixed(1));
+}
+
+function getBatchRemainingMinutes() {
+  if (isSleeping || batchStartedAt <= 0) return 0;
+  const remaining = BATCH_MAX_DURATION_MS - (Date.now() - batchStartedAt);
+  return Math.max(0, Number((remaining / 60000).toFixed(1)));
 }
 
 function encodeBase58(buffer) {
@@ -226,12 +239,12 @@ function sendHeliusWsPayload(payload) {
 }
 
 // ==========================================
-// 3. Sleep Control & Helius Subscription Management
+// 3. Batch Cycle, Sleep Control & Helius Subscriptions
 // ==========================================
 function subscribeMintOnHelius(mint) {
   try {
-    if (isSleeping || !mint || alertedTokens.has(mint)) return;
-    if (cycleCheckedMints.has(mint) || cycleCheckedMints.size >= MAX_CYCLE_CHECKS) return;
+    if (isSleeping || batchDeadlineReached || isFinalizingBatch || !mint || alertedTokens.has(mint)) return;
+    if (batchCheckedMints.has(mint) || batchCheckedMints.size >= MAX_BATCH_CHECKS) return;
     if (mintToSubId.has(mint)) return;
 
     if (mintToSubId.size >= MAX_HELIUS_SUBSCRIPTIONS) {
@@ -304,17 +317,71 @@ function evictOldestSubscription() {
   }
 }
 
+function startNewSearchCycle() {
+  try {
+    if (batchTimeoutTimer) {
+      clearTimeout(batchTimeoutTimer);
+      batchTimeoutTimer = null;
+    }
+    if (sleepTimer) {
+      clearTimeout(sleepTimer);
+      sleepTimer = null;
+    }
+
+    isSleeping = false;
+    sleepUntil = 0;
+    sleepReason = 'none';
+    batchDeadlineReached = false;
+    isFinalizingBatch = false;
+    batchCheckedMints.clear();
+    batchQualifiedCandidates.length = 0;
+    batchStartedAt = Date.now();
+
+    batchTimeoutTimer = setTimeout(() => {
+      onBatchTimeout();
+    }, BATCH_MAX_DURATION_MS);
+
+    console.log(
+      `🔥 Started new Top-1-of-${MAX_BATCH_CHECKS} batch cycle (max ${BATCH_MAX_DURATION_MS / 60000}m duration).`
+    );
+  } catch (err) {
+    console.error('⚠️ Error in startNewSearchCycle:', err.message);
+  }
+}
+
+function onBatchTimeout() {
+  try {
+    batchTimeoutTimer = null;
+    if (isSleeping || isFinalizingBatch) return;
+
+    batchDeadlineReached = true;
+    console.log(
+      `⏰ 5-minute batch deadline reached (${batchCheckedMints.size}/${MAX_BATCH_CHECKS} checked, ${batchQualifiedCandidates.length} qualified).`
+    );
+
+    if (!isInspectingToken) {
+      finalizeBatch();
+    }
+  } catch (err) {
+    console.error('⚠️ Error in onBatchTimeout:', err.message);
+  }
+}
+
 function enterSleepMode(durationMs, reason) {
   try {
-    if (isSleeping) return;
+    if (batchTimeoutTimer) {
+      clearTimeout(batchTimeoutTimer);
+      batchTimeoutTimer = null;
+    }
 
     isSleeping = true;
     sleepUntil = Date.now() + durationMs;
     sleepReason = reason;
+    batchDeadlineReached = false;
+    isFinalizingBatch = false;
 
     unsubscribeAllFromHelius();
 
-    // Cancel any queued Helius RPC calls immediately
     while (rpcQueue.length > 0) {
       const item = rpcQueue.shift();
       if (item && typeof item.resolve === 'function') {
@@ -323,6 +390,8 @@ function enterSleepMode(durationMs, reason) {
     }
 
     tokens.clear();
+    batchCheckedMints.clear();
+    batchQualifiedCandidates.length = 0;
 
     if (sleepTimer) {
       clearTimeout(sleepTimer);
@@ -334,16 +403,8 @@ function enterSleepMode(durationMs, reason) {
     );
 
     sleepTimer = setTimeout(() => {
-      try {
-        isSleeping = false;
-        sleepUntil = 0;
-        sleepReason = 'none';
-        sleepTimer = null;
-        cycleCheckedMints.clear();
-        console.log('🔥 Bot woke up! Starting a new search cycle (max 10 candidate checks).');
-      } catch (err) {
-        console.error('⚠️ Error waking up from sleep mode:', err.message);
-      }
+      sleepTimer = null;
+      startNewSearchCycle();
     }, durationMs);
   } catch (err) {
     console.error('⚠️ Error in enterSleepMode:', err.message);
@@ -876,6 +937,8 @@ async function sendTelegramAlert(data) {
       marketCapUsd,
       ageMinutes,
       holderAnalysis,
+      batchCheckedCount,
+      batchQualifiedCount,
     } = data;
 
     const safeName = escapeHtml(token.name || 'Unknown Token');
@@ -890,8 +953,8 @@ async function sendTelegramAlert(data) {
       .join(' | ');
 
     const message = [
-      `🚨 <b>SNIPER ECONOMY ALERT: ${safeName} ($${safeSymbol})</b>`,
-      `📌 <i>${stageBadge}</i>`,
+      `🏆 <b>TOP 1 OF ${batchCheckedCount} BATCH WINNER: ${safeName} ($${safeSymbol})</b>`,
+      `📌 <i>${stageBadge} • Best of ${batchQualifiedCount} qualified</i>`,
       ``,
       `💰 <b>Buy Volume (Last 3m):</b> <code>${buyVolumeSol.toFixed(2)} SOL</code>`,
       `📊 <b>Buy Txs:</b> <code>${buyCount}</code> | 👛 <b>Unique Buyers:</b> <code>${uniqueBuyersCount}</code>`,
@@ -925,7 +988,7 @@ async function sendTelegramAlert(data) {
     );
 
     const messageId = response?.data?.result?.message_id || null;
-    console.log(`✅ Telegram alert sent for token: ${token.symbol} (${mint}) [msg_id: ${messageId}]`);
+    console.log(`✅ Winner alert sent for ${token.symbol} (${mint}) [msg_id: ${messageId}]`);
     return messageId;
   } catch (err) {
     console.error(
@@ -967,7 +1030,6 @@ async function sendMultiplierReply(mint, tracker, multiplier, currentMC) {
   }
 }
 
-// Runs continuously even while sleeping (100% free Jupiter Price API)
 async function checkAllMultipliers() {
   if (isCheckingMultipliers) return;
   isCheckingMultipliers = true;
@@ -1029,7 +1091,7 @@ function startMultiplierTracker() {
 }
 
 // ==========================================
-// 8. Sniper Economy Evaluation Pipeline (Max 10 Candidates / Cycle)
+// 8. Top 1 of 8 Batch Evaluation & Finalization
 // ==========================================
 function calculateMarketCapSol(token) {
   try {
@@ -1063,17 +1125,112 @@ async function resolveCurrentMarketCapUsd(token) {
   }
 }
 
+async function finalizeBatch() {
+  if (isSleeping || isFinalizingBatch) return;
+  isFinalizingBatch = true;
+
+  try {
+    if (batchTimeoutTimer) {
+      clearTimeout(batchTimeoutTimer);
+      batchTimeoutTimer = null;
+    }
+
+    unsubscribeAllFromHelius();
+
+    const checkedCount = batchCheckedMints.size;
+    const qualifiedCount = batchQualifiedCandidates.length;
+
+    if (qualifiedCount === 0) {
+      console.log(
+        `📉 Batch complete (${checkedCount}/${MAX_BATCH_CHECKS} inspected): 0 tokens passed safety filters (< ${MAX_TOP10_PERCENT}% Top 10 & >= ${MIN_UNIQUE_BUYERS} buyers). Resting for 3 minutes...`
+      );
+      enterSleepMode(BATCH_REST_DURATION_MS, 'batch_rest_3m');
+      return;
+    }
+
+    // Select the qualified token with the highest SOL buy volume
+    batchQualifiedCandidates.sort((a, b) => b.buyVolumeSol - a.buyVolumeSol);
+    const winner = batchQualifiedCandidates[0];
+    const winnerToken = winner.token;
+
+    console.log(
+      `🏆 Batch Winner Selected: $${winnerToken.symbol} (${winnerToken.mint}) with ${winner.buyVolumeSol.toFixed(2)} SOL out of ${qualifiedCount} qualified (${checkedCount} inspected).`
+    );
+
+    const marketCapUsd = await resolveCurrentMarketCapUsd(winnerToken);
+    const currentAgeMinutes = (Date.now() - winnerToken.createdAt) / (60 * 1000);
+
+    const messageId = await sendTelegramAlert({
+      token: winnerToken,
+      buyVolumeSol: winner.buyVolumeSol,
+      buyCount: winner.buyCount,
+      uniqueBuyersCount: winner.uniqueBuyersCount,
+      marketCapUsd,
+      ageMinutes: currentAgeMinutes,
+      holderAnalysis: winner.holderAnalysis,
+      batchCheckedCount: checkedCount,
+      batchQualifiedCount: qualifiedCount,
+    });
+
+    if (messageId) {
+      alertedTokens.add(winnerToken.mint);
+
+      if (marketCapUsd > 0) {
+        trackedTokens.set(winnerToken.mint, {
+          messageId,
+          symbol: winnerToken.symbol || 'UNKNOWN',
+          initialMC: marketCapUsd,
+          alertTime: Date.now(),
+          lastMultiplier: 1,
+        });
+      }
+
+      // Hard Pause: Stop all Helius monitoring & checks for 20 minutes
+      enterSleepMode(HARD_PAUSE_DURATION_MS, 'alert_pause_20m');
+    } else {
+      enterSleepMode(BATCH_REST_DURATION_MS, 'telegram_error_rest_3m');
+    }
+  } catch (err) {
+    console.error('⚠️ Error in finalizeBatch:', err.message);
+    enterSleepMode(BATCH_REST_DURATION_MS, 'batch_error_rest_3m');
+  } finally {
+    isFinalizingBatch = false;
+  }
+}
+
+function triggerNextWaitingCandidate() {
+  try {
+    if (isSleeping || batchDeadlineReached || isFinalizingBatch || isInspectingToken) return;
+    if (batchCheckedMints.size >= MAX_BATCH_CHECKS) return;
+
+    const now = Date.now();
+    for (const [mint, token] of tokens.entries()) {
+      if (alertedTokens.has(mint) || batchCheckedMints.has(mint)) continue;
+      if ((now - token.createdAt) / 60000 >= MAX_TOKEN_AGE_MINUTES) continue;
+
+      token.recentBuyTxs = token.recentBuyTxs.filter((tx) => now - tx.timestamp <= MOMENTUM_WINDOW_MS);
+      if (token.recentBuyTxs.length >= PREFILTER_MIN_BUY_TXS) {
+        evaluateTokenCandidate(token);
+        break;
+      }
+    }
+  } catch (err) {
+    console.error('⚠️ Error in triggerNextWaitingCandidate:', err.message);
+  }
+}
+
 async function evaluateTokenCandidate(token) {
   const mint = token?.mint;
   if (!mint) return;
 
-  // Block any check during sleep, active inspection, or if already checked in this cycle
   if (
     isSleeping ||
+    batchDeadlineReached ||
+    isFinalizingBatch ||
     isInspectingToken ||
     alertedTokens.has(mint) ||
-    cycleCheckedMints.has(mint) ||
-    cycleCheckedMints.size >= MAX_CYCLE_CHECKS
+    batchCheckedMints.has(mint) ||
+    batchCheckedMints.size >= MAX_BATCH_CHECKS
   ) {
     return;
   }
@@ -1088,17 +1245,15 @@ async function evaluateTokenCandidate(token) {
   token.recentBuyTxs = token.recentBuyTxs.filter((tx) => now - tx.timestamp <= MOMENTUM_WINDOW_MS);
   if (token.recentBuyTxs.length < PREFILTER_MIN_BUY_TXS) return;
 
-  // Lock & count this candidate against the 10-check limit for the current cycle
   isInspectingToken = true;
-  cycleCheckedMints.add(mint);
+  batchCheckedMints.add(mint);
   unsubscribeMintOnHelius(mint);
 
-  const checkNumber = cycleCheckedMints.size;
-  let alertSent = false;
+  const checkNumber = batchCheckedMints.size;
 
   try {
     console.log(
-      `🔍 [Check ${checkNumber}/${MAX_CYCLE_CHECKS}] Inspecting ${token.symbol} (${mint}) with ${token.recentBuyTxs.length} buy logs in 3m...`
+      `🔍 [Batch ${checkNumber}/${MAX_BATCH_CHECKS}] Inspecting ${token.symbol} (${mint}) with ${token.recentBuyTxs.length} buy logs in 3m...`
     );
 
     const txResults = await Promise.all(
@@ -1115,67 +1270,48 @@ async function evaluateTokenCandidate(token) {
     const exactBuyVolumeSol = validBuys.reduce((sum, tx) => sum + tx.solAmount, 0);
     const uniqueBuyers = new Set(validBuys.map((tx) => tx.trader).filter(Boolean));
 
-    if (exactBuyVolumeSol <= MIN_EXACT_BUY_VOLUME_SOL || uniqueBuyers.size < MIN_UNIQUE_BUYERS) {
+    if (uniqueBuyers.size < MIN_UNIQUE_BUYERS) {
       console.log(
-        `⏭️ [Check ${checkNumber}/${MAX_CYCLE_CHECKS}] Rejected ${token.symbol} (${mint}): Volume = ${exactBuyVolumeSol.toFixed(2)} SOL (req > ${MIN_EXACT_BUY_VOLUME_SOL}), Buyers = ${uniqueBuyers.size} (req >= ${MIN_UNIQUE_BUYERS})`
+        `⏭️ [Batch ${checkNumber}/${MAX_BATCH_CHECKS}] Rejected ${token.symbol} (${mint}): Unique Buyers = ${uniqueBuyers.size} (req >= ${MIN_UNIQUE_BUYERS}) | Volume = ${exactBuyVolumeSol.toFixed(2)} SOL`
       );
       return;
     }
 
     const holderAnalysis = await analyzeTopHolders(token);
     if (!holderAnalysis) {
-      console.log(`⚠️ [Check ${checkNumber}/${MAX_CYCLE_CHECKS}] Skipped ${token.symbol} (${mint}): Unable to fetch top holders data`);
+      console.log(`⚠️ [Batch ${checkNumber}/${MAX_BATCH_CHECKS}] Skipped ${token.symbol} (${mint}): Unable to fetch top holders data`);
       return;
     }
 
-    if (holderAnalysis.top10Percent > MAX_TOP10_PERCENT) {
+    if (holderAnalysis.top10Percent >= MAX_TOP10_PERCENT) {
       console.log(
-        `🚫 [Check ${checkNumber}/${MAX_CYCLE_CHECKS}] Security rejected ${token.symbol} (${mint}): Top 10 = ${holderAnalysis.top10Percent.toFixed(2)}% (max ${MAX_TOP10_PERCENT}%)`
+        `🚫 [Batch ${checkNumber}/${MAX_BATCH_CHECKS}] Security rejected ${token.symbol} (${mint}): Top 10 = ${holderAnalysis.top10Percent.toFixed(2)}% (req < ${MAX_TOP10_PERCENT}%)`
       );
       return;
     }
 
-    if (isSleeping || alertedTokens.has(mint)) return;
-
-    const marketCapUsd = await resolveCurrentMarketCapUsd(token);
-    const currentAgeMinutes = (Date.now() - token.createdAt) / (60 * 1000);
-
-    const messageId = await sendTelegramAlert({
+    batchQualifiedCandidates.push({
       token,
       buyVolumeSol: exactBuyVolumeSol,
       buyCount: validBuys.length,
       uniqueBuyersCount: uniqueBuyers.size,
-      marketCapUsd,
-      ageMinutes: currentAgeMinutes,
       holderAnalysis,
     });
 
-    if (messageId) {
-      alertSent = true;
-      alertedTokens.add(mint);
-
-      if (marketCapUsd > 0) {
-        trackedTokens.set(mint, {
-          messageId,
-          symbol: token.symbol || 'UNKNOWN',
-          initialMC: marketCapUsd,
-          alertTime: Date.now(),
-          lastMultiplier: 1,
-        });
-      }
-
-      // Hard Pause: Stop everything for 20 minutes after sending an alert
-      enterSleepMode(HARD_PAUSE_DURATION_MS, 'alert_pause_20m');
-    }
+    console.log(
+      `✅ [Batch ${checkNumber}/${MAX_BATCH_CHECKS}] Qualified ${token.symbol} (${mint}): Volume = ${exactBuyVolumeSol.toFixed(2)} SOL | Buyers = ${uniqueBuyers.size} | Top 10 = ${holderAnalysis.top10Percent.toFixed(2)}%`
+    );
   } catch (err) {
     console.error(`⚠️ Error in evaluateTokenCandidate (${mint}):`, err.message);
   } finally {
     isInspectingToken = false;
 
-    // If all 10 candidates in this cycle failed to qualify, rest for 5 minutes
-    if (!alertSent && !isSleeping && cycleCheckedMints.size >= MAX_CYCLE_CHECKS) {
-      console.log(`🛑 Reached max ${MAX_CYCLE_CHECKS} candidate checks with no qualifying token.`);
-      enterSleepMode(CYCLE_REST_DURATION_MS, 'cycle_rest_5m');
+    if (!isSleeping && !isFinalizingBatch) {
+      if (batchDeadlineReached || batchCheckedMints.size >= MAX_BATCH_CHECKS) {
+        finalizeBatch();
+      } else {
+        setImmediate(() => triggerNextWaitingCandidate());
+      }
     }
   }
 }
@@ -1185,10 +1321,10 @@ async function evaluateTokenCandidate(token) {
 // ==========================================
 function handleTokenCreate(data) {
   try {
-    if (isSleeping || cycleCheckedMints.size >= MAX_CYCLE_CHECKS) return;
+    if (isSleeping || batchDeadlineReached || batchCheckedMints.size >= MAX_BATCH_CHECKS) return;
 
     const mint = data.mint;
-    if (!mint || alertedTokens.has(mint) || cycleCheckedMints.has(mint)) return;
+    if (!mint || alertedTokens.has(mint) || batchCheckedMints.has(mint)) return;
 
     const now = Date.now();
     if (!tokens.has(mint)) {
@@ -1229,10 +1365,10 @@ function handleTokenCreate(data) {
 
 function handleTokenMigration(data) {
   try {
-    if (isSleeping || cycleCheckedMints.size >= MAX_CYCLE_CHECKS) return;
+    if (isSleeping || batchDeadlineReached || batchCheckedMints.size >= MAX_BATCH_CHECKS) return;
 
     const mint = data.mint;
-    if (!mint || alertedTokens.has(mint) || cycleCheckedMints.has(mint)) return;
+    if (!mint || alertedTokens.has(mint) || batchCheckedMints.has(mint)) return;
 
     const now = Date.now();
     const poolName = data.pool || 'PumpSwap/Raydium';
@@ -1283,7 +1419,7 @@ function handlePumpPortalMessage(rawMessage) {
       return;
     }
 
-    if (isSleeping) return;
+    if (isSleeping || batchDeadlineReached) return;
 
     if (data.txType === 'create') {
       handleTokenCreate(data);
@@ -1307,7 +1443,7 @@ function handleHeliusMessage(rawMessage) {
       pendingSubRequests.delete(msg.id);
 
       if (typeof msg.result === 'number') {
-        if (isSleeping) {
+        if (isSleeping || batchDeadlineReached || isFinalizingBatch) {
           sendHeliusWsPayload({
             jsonrpc: '2.0',
             id: rpcReqId++,
@@ -1333,9 +1469,11 @@ function handleHeliusMessage(rawMessage) {
       if (
         !token ||
         isSleeping ||
+        batchDeadlineReached ||
+        isFinalizingBatch ||
         alertedTokens.has(mint) ||
-        cycleCheckedMints.has(mint) ||
-        cycleCheckedMints.size >= MAX_CYCLE_CHECKS
+        batchCheckedMints.has(mint) ||
+        batchCheckedMints.size >= MAX_BATCH_CHECKS
       ) {
         unsubscribeMintOnHelius(mint);
         return;
@@ -1480,12 +1618,12 @@ function connectHeliusWs() {
       try {
         console.log('🟢 Connected successfully to Helius WebSocket');
 
-        if (!isSleeping && cycleCheckedMints.size < MAX_CYCLE_CHECKS) {
+        if (!isSleeping && !batchDeadlineReached && batchCheckedMints.size < MAX_BATCH_CHECKS) {
           const now = Date.now();
           for (const [mint, token] of tokens.entries()) {
             if (
               !alertedTokens.has(mint) &&
-              !cycleCheckedMints.has(mint) &&
+              !batchCheckedMints.has(mint) &&
               (now - token.createdAt) / 60000 < MAX_TOKEN_AGE_MINUTES
             ) {
               subscribeMintOnHelius(mint);
@@ -1544,7 +1682,7 @@ function startMemoryCleanup() {
         if (
           !token ||
           alertedTokens.has(mint) ||
-          cycleCheckedMints.has(mint) ||
+          batchCheckedMints.has(mint) ||
           (now - token.createdAt) / 60000 >= MAX_TOKEN_AGE_MINUTES
         ) {
           unsubscribeMintOnHelius(mint);
@@ -1570,7 +1708,7 @@ function startMemoryCleanup() {
 
       const statusLabel = isSleeping
         ? `Sleeping (${sleepReason}, ${getSleepRemainingMinutes()}m left)`
-        : `Hunting (Checks: ${cycleCheckedMints.size}/${MAX_CYCLE_CHECKS})`;
+        : `Batch Hunting (Checked: ${batchCheckedMints.size}/${MAX_BATCH_CHECKS}, Qualified: ${batchQualifiedCandidates.length}, ${getBatchRemainingMinutes()}m left)`;
 
       console.log(
         `🧹 Memory cleanup [${statusLabel}]: Removed ${deletedCount} expired | Discovered: ${tokens.size} | Multiplier Tracked: ${trackedTokens.size} | Helius Subs: ${mintToSubId.size} | RPC Queue: ${rpcQueue.length} | Alerts Sent: ${alertedTokens.size}`
@@ -1601,8 +1739,10 @@ try {
         isSleeping,
         sleepReason,
         sleepRemainingMinutes: getSleepRemainingMinutes(),
-        cycleChecksUsed: cycleCheckedMints.size,
-        maxCycleChecks: MAX_CYCLE_CHECKS,
+        batchChecksUsed: batchCheckedMints.size,
+        maxBatchChecks: MAX_BATCH_CHECKS,
+        batchQualifiedCount: batchQualifiedCandidates.length,
+        batchRemainingMinutes: getBatchRemainingMinutes(),
         discoveredTokens: tokens.size,
         trackedMultipliers: trackedTokens.size,
         activeHeliusSubscriptions: mintToSubId.size,
@@ -1625,10 +1765,11 @@ try {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting Sniper Economy bot (Max 10 checks/cycle | 20m hard pause after alert)...');
+    console.log('🚀 Starting Top-1-of-8 Batch Solana Sniper Bot (20m hard sleep after winner)...');
     await getSolPriceUsd();
     startMemoryCleanup();
     startMultiplierTracker();
+    startNewSearchCycle();
     connectHeliusWs();
     connectPumpPortalWs();
   } catch (err) {
