@@ -26,8 +26,8 @@ const JUPITER_PRICE_V3_BASE_URL = 'https://api.jup.ag/price/v3';
 
 // Top 1 of 8 Batch & Safety Filter Thresholds
 const MOMENTUM_WINDOW_MS = 3 * 60 * 1000;         // 3-minute sliding window
-const PREFILTER_MIN_BUY_TXS = 15;                 // Candidate threshold: >= 15 buys in 3m
-const MIN_UNIQUE_BUYERS = 15;                     // Safety filter: >= 15 unique wallets
+const PREFILTER_MIN_BUY_TXS = 8;                  // Candidate threshold: >= 8 buys in 3m
+const MIN_UNIQUE_BUYERS = 8;                      // Safety filter: >= 8 unique wallets
 const MAX_TOP10_PERCENT = 25;                     // Safety filter: Top 10 < 25%
 const MAX_TOKEN_AGE_MINUTES = 45;                 // Max token age to evaluate
 
@@ -1765,7 +1765,7 @@ try {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting Top-1-of-8 Batch Solana Sniper Bot (20m hard sleep after winner)...');
+    console.log('🚀 Starting Top-1-of-8 Batch Solana Sniper Bot (min 8 buys, min 8 buyers, <25% Top 10, 20m sleep)...');
     await getSolPriceUsd();
     startMemoryCleanup();
     startMultiplierTracker();
