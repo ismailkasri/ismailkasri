@@ -23,6 +23,7 @@ const HELIUS_RPC_URL = `https://mainnet.helius-rpc.com/?api-key=${HELIUS_API_KEY
 const SOL_MINT = 'So11111111111111111111111111111111111111112';
 const JUPITER_PRICE_V2_BASE_URL = 'https://api.jup.ag/price/v2';
 const JUPITER_PRICE_V3_BASE_URL = 'https://api.jup.ag/price/v3';
+const RUGCHECK_BASE_URL = 'https://api.rugcheck.xyz/v1/tokens';
 
 // Top 1 of 8 Batch & Safety Filter Thresholds
 const MOMENTUM_WINDOW_MS = 3 * 60 * 1000;         // 3-minute sliding window
@@ -31,11 +32,15 @@ const MIN_UNIQUE_BUYERS = 8;                      // Safety filter: >= 8 unique 
 const MAX_TOP10_PERCENT = 25;                     // Safety filter: Top 10 < 25%
 const MAX_TOKEN_AGE_MINUTES = 45;                 // Max token age to evaluate
 
+// RugCheck Liquidity & LP Thresholds
+const MIN_LIQUIDITY_USD = 10000;                  // Reject if totalMarketLiquidity < $10,000
+const MIN_LP_LOCKED_PCT = 90;                     // Reject migrated pools if lpLockedPct < 90%
+
 // Batch & Sleep Timers
 const MAX_BATCH_CHECKS = 8;                       // Inspect up to 8 candidate coins per batch
 const BATCH_MAX_DURATION_MS = 5 * 60 * 1000;      // Max 5 minutes per batch cycle
 const HARD_PAUSE_DURATION_MS = 20 * 60 * 1000;    // 20 minutes hard sleep after sending winner
-const BATCH_REST_DURATION_MS = 3 * 60 * 1000;     // 3 minutes rest if 0 candidates pass safety
+const BATCH_REST_DURATION_MS = 3 * 60 * 1000;     // 3 minutes rest if no candidate passes
 
 // Multiplier Tracker Settings (100% Free Jupiter API)
 const MULTIPLIER_LEVELS = [1.5, 2, 3, 5, 8, 10, 15, 20, 50];
@@ -510,7 +515,116 @@ async function fetchBatchTokenPricesUsd(mints) {
 }
 
 // ==========================================
-// 5. Helius RPC Rate Limiter Queue (Max 4 RPS)
+// 5. Free RugCheck API Liquidity & Safety Check
+// ==========================================
+async function checkRugCheckLiquidityAndSafety(token) {
+  try {
+    const mint = token.mint;
+    const summaryUrl = `${RUGCHECK_BASE_URL}/${mint}/report/summary`;
+    const summaryRes = await axios.get(summaryUrl, {
+      headers: { Accept: 'application/json' },
+      timeout: 8000,
+    });
+
+    const summary = summaryRes?.data || {};
+    let risks = Array.isArray(summary.risks) ? summary.risks : [];
+    let lpLockedPct =
+      summary.lpLockedPct !== undefined && summary.lpLockedPct !== null
+        ? Number(summary.lpLockedPct)
+        : null;
+    let totalMarketLiquidity =
+      summary.totalMarketLiquidity !== undefined && summary.totalMarketLiquidity !== null
+        ? Number(summary.totalMarketLiquidity)
+        : null;
+
+    // Fail fast if summary already contains a "danger" risk
+    const summaryDanger = risks.find((r) => String(r?.level || '').toLowerCase() === 'danger');
+    if (summaryDanger) {
+      return {
+        passed: false,
+        reason: `RugCheck danger risk: ${summaryDanger.name || summaryDanger.description || 'Unknown'}`,
+      };
+    }
+
+    // RugCheck /report/summary typically omits totalMarketLiquidity; fetch full /report if missing
+    let reportMarkets = [];
+    if (totalMarketLiquidity === null || !Number.isFinite(totalMarketLiquidity)) {
+      const fullReportRes = await axios.get(`${RUGCHECK_BASE_URL}/${mint}/report`, {
+        headers: { Accept: 'application/json' },
+        timeout: 8000,
+      });
+      const fullReport = fullReportRes?.data || {};
+
+      if (Number.isFinite(Number(fullReport.totalMarketLiquidity))) {
+        totalMarketLiquidity = Number(fullReport.totalMarketLiquidity);
+      }
+
+      if (Array.isArray(fullReport.risks) && fullReport.risks.length > 0) {
+        risks = fullReport.risks;
+        const fullDanger = risks.find((r) => String(r?.level || '').toLowerCase() === 'danger');
+        if (fullDanger) {
+          return {
+            passed: false,
+            reason: `RugCheck danger risk: ${fullDanger.name || fullDanger.description || 'Unknown'}`,
+          };
+        }
+      }
+
+      if (Array.isArray(fullReport.markets)) {
+        reportMarkets = fullReport.markets;
+        if (lpLockedPct === null || !Number.isFinite(lpLockedPct)) {
+          const marketWithLock = reportMarkets.find(
+            (m) => m?.lp && Number.isFinite(Number(m.lp.lpLockedPct))
+          );
+          if (marketWithLock) {
+            lpLockedPct = Number(marketWithLock.lp.lpLockedPct);
+          }
+        }
+      }
+    }
+
+    // 1. Reject immediately if totalMarketLiquidity < $10,000
+    if (!Number.isFinite(totalMarketLiquidity) || totalMarketLiquidity < MIN_LIQUIDITY_USD) {
+      return {
+        passed: false,
+        reason: `Low liquidity ($${Number(totalMarketLiquidity || 0).toFixed(0)} < $${MIN_LIQUIDITY_USD})`,
+      };
+    }
+
+    // 2. For migrated pools (Raydium / PumpSwap), require lpLockedPct >= 90% when reported
+    const hasAmmMarket = reportMarkets.some((m) =>
+      /raydium|pumpswap|pump_fun_amm|meteora|orca/i.test(String(m?.marketType || ''))
+    );
+    const isMigratedPool = Boolean(token.migrated || hasAmmMarket);
+
+    if (
+      isMigratedPool &&
+      lpLockedPct !== null &&
+      Number.isFinite(lpLockedPct) &&
+      lpLockedPct < MIN_LP_LOCKED_PCT
+    ) {
+      return {
+        passed: false,
+        reason: `Low LP lock/burn (${lpLockedPct.toFixed(1)}% < ${MIN_LP_LOCKED_PCT}%)`,
+      };
+    }
+
+    return {
+      passed: true,
+      totalMarketLiquidity,
+      lpLockedPct,
+      isMigratedPool,
+    };
+  } catch (err) {
+    return {
+      passed: false,
+      reason: `RugCheck API error: ${err.message}`,
+    };
+  }
+}
+
+// ==========================================
+// 6. Helius RPC Rate Limiter Queue (Max 4 RPS)
 // ==========================================
 async function executeHeliusRpc(method, params) {
   try {
@@ -636,7 +750,7 @@ function heliusRpcCall(method, params, options = {}) {
 }
 
 // ==========================================
-// 6. Transaction Inspection & Holder Security Analysis
+// 7. Transaction Inspection & Holder Security Analysis
 // ==========================================
 function matchEventDiscriminator(buf, targetDisc) {
   try {
@@ -925,7 +1039,7 @@ async function analyzeTopHolders(token) {
 }
 
 // ==========================================
-// 7. Telegram Alerts & Free 30s Multiplier Tracker
+// 8. Telegram Alerts & Free 30s Multiplier Tracker
 // ==========================================
 async function sendTelegramAlert(data) {
   try {
@@ -937,6 +1051,7 @@ async function sendTelegramAlert(data) {
       marketCapUsd,
       ageMinutes,
       holderAnalysis,
+      rugCheck,
       batchCheckedCount,
       batchQualifiedCount,
     } = data;
@@ -952,6 +1067,15 @@ async function sendTelegramAlert(data) {
       .map((h) => `${h.percent.toFixed(1)}%`)
       .join(' | ');
 
+    let lpStatusLabel = '🔥 Burned / Safe';
+    if (rugCheck.lpLockedPct !== null && Number.isFinite(rugCheck.lpLockedPct) && rugCheck.lpLockedPct >= MIN_LP_LOCKED_PCT) {
+      lpStatusLabel = `🔥 Burned / Locked ${rugCheck.lpLockedPct.toFixed(0)}%`;
+    } else if (!rugCheck.isMigratedPool) {
+      lpStatusLabel = '⚡ Pump.fun Curve / Safe';
+    }
+
+    const liquidityDisplay = `$${formatMultiplierMc(rugCheck.totalMarketLiquidity)} (${lpStatusLabel})`;
+
     const message = [
       `🏆 <b>TOP 1 OF ${batchCheckedCount} BATCH WINNER: ${safeName} ($${safeSymbol})</b>`,
       `📌 <i>${stageBadge} • Best of ${batchQualifiedCount} qualified</i>`,
@@ -959,6 +1083,7 @@ async function sendTelegramAlert(data) {
       `💰 <b>Buy Volume (Last 3m):</b> <code>${buyVolumeSol.toFixed(2)} SOL</code>`,
       `📊 <b>Buy Txs:</b> <code>${buyCount}</code> | 👛 <b>Unique Buyers:</b> <code>${uniqueBuyersCount}</code>`,
       `💎 <b>Market Cap (MC):</b> <code>${formatUsd(marketCapUsd)}</code>`,
+      `💧 <b>Liquidity:</b> <code>${liquidityDisplay}</code>`,
       `⏱ <b>Token Age:</b> <code>${ageMinutes.toFixed(1)} min</code>`,
       ``,
       `🛡 <b>Top 10 Holders:</b> <code>${holderAnalysis.top10Percent.toFixed(2)}%</code>`,
@@ -1091,7 +1216,7 @@ function startMultiplierTracker() {
 }
 
 // ==========================================
-// 8. Top 1 of 8 Batch Evaluation & Finalization
+// 9. Top 1 of 8 Batch Evaluation & RugCheck Finalization
 // ==========================================
 function calculateMarketCapSol(token) {
   try {
@@ -1148,13 +1273,42 @@ async function finalizeBatch() {
       return;
     }
 
-    // Select the qualified token with the highest SOL buy volume
+    // Sort candidates by highest SOL buy volume descending
     batchQualifiedCandidates.sort((a, b) => b.buyVolumeSol - a.buyVolumeSol);
-    const winner = batchQualifiedCandidates[0];
+
+    // Validate top candidates sequentially via RugCheck (fall back to 2nd/3rd best if rejected)
+    let winner = null;
+    let winnerRugCheck = null;
+
+    for (let i = 0; i < batchQualifiedCandidates.length; i++) {
+      const candidate = batchQualifiedCandidates[i];
+      const rugCheck = await checkRugCheckLiquidityAndSafety(candidate.token);
+
+      if (!rugCheck.passed) {
+        console.log(
+          `🚫 RugCheck rejected #${i + 1} candidate $${candidate.token.symbol} (${candidate.token.mint}): ${rugCheck.reason}`
+        );
+        await sleep(300);
+        continue;
+      }
+
+      winner = candidate;
+      winnerRugCheck = rugCheck;
+      break;
+    }
+
+    if (!winner || !winnerRugCheck) {
+      console.log(
+        `📉 Batch complete (${checkedCount}/${MAX_BATCH_CHECKS} inspected): All ${qualifiedCount} qualified candidates failed RugCheck liquidity/safety filters. Resting for 3 minutes...`
+      );
+      enterSleepMode(BATCH_REST_DURATION_MS, 'rugcheck_rest_3m');
+      return;
+    }
+
     const winnerToken = winner.token;
 
     console.log(
-      `🏆 Batch Winner Selected: $${winnerToken.symbol} (${winnerToken.mint}) with ${winner.buyVolumeSol.toFixed(2)} SOL out of ${qualifiedCount} qualified (${checkedCount} inspected).`
+      `🏆 Batch Winner Selected: $${winnerToken.symbol} (${winnerToken.mint}) | Vol: ${winner.buyVolumeSol.toFixed(2)} SOL | Liq: $${winnerRugCheck.totalMarketLiquidity.toFixed(0)}`
     );
 
     const marketCapUsd = await resolveCurrentMarketCapUsd(winnerToken);
@@ -1168,6 +1322,7 @@ async function finalizeBatch() {
       marketCapUsd,
       ageMinutes: currentAgeMinutes,
       holderAnalysis: winner.holderAnalysis,
+      rugCheck: winnerRugCheck,
       batchCheckedCount: checkedCount,
       batchQualifiedCount: qualifiedCount,
     });
@@ -1317,7 +1472,7 @@ async function evaluateTokenCandidate(token) {
 }
 
 // ==========================================
-// 9. PumpPortal Message Handlers (Discovery & Migration Only)
+// 10. PumpPortal Message Handlers (Discovery & Migration Only)
 // ==========================================
 function handleTokenCreate(data) {
   try {
@@ -1432,7 +1587,7 @@ function handlePumpPortalMessage(rawMessage) {
 }
 
 // ==========================================
-// 10. Helius WebSocket Message Handler (Buy Counter Only)
+// 11. Helius WebSocket Message Handler (Buy Counter Only)
 // ==========================================
 function handleHeliusMessage(rawMessage) {
   try {
@@ -1506,7 +1661,7 @@ function handleHeliusMessage(rawMessage) {
 }
 
 // ==========================================
-// 11. WebSocket Connections & Auto-Reconnect
+// 12. WebSocket Connections & Auto-Reconnect
 // ==========================================
 function schedulePumpReconnect() {
   try {
@@ -1666,7 +1821,7 @@ function connectHeliusWs() {
 }
 
 // ==========================================
-// 12. Memory Cleanup & Subscription Pruning
+// 13. Memory Cleanup & Subscription Pruning
 // ==========================================
 function startMemoryCleanup() {
   setInterval(() => {
@@ -1720,7 +1875,7 @@ function startMemoryCleanup() {
 }
 
 // ==========================================
-// 13. Process Protection & Keep-Alive HTTP Server (Render)
+// 14. Process Protection & Keep-Alive HTTP Server (Render)
 // ==========================================
 process.on('uncaughtException', (err) => {
   console.error('🛡️ Uncaught Exception caught:', err.message);
@@ -1736,6 +1891,7 @@ try {
     res.end(
       JSON.stringify({
         status: 'ok',
+        chain: 'Solana',
         isSleeping,
         sleepReason,
         sleepRemainingMinutes: getSleepRemainingMinutes(),
@@ -1761,11 +1917,11 @@ try {
 }
 
 // ==========================================
-// 14. Start Bot
+// 15. Start Bot
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting Top-1-of-8 Batch Solana Sniper Bot (min 8 buys, min 8 buyers, <25% Top 10, 20m sleep)...');
+    console.log('🚀 Starting Top-1-of-8 Batch Solana Sniper Bot (with RugCheck Liquidity Filter & 20m hard sleep)...');
     await getSolPriceUsd();
     startMemoryCleanup();
     startMultiplierTracker();
