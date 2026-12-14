@@ -24,17 +24,20 @@ const SOL_MINT = 'So11111111111111111111111111111111111111112';
 const JUPITER_PRICE_V2_BASE_URL = 'https://api.jup.ag/price/v2';
 const JUPITER_PRICE_V3_BASE_URL = 'https://api.jup.ag/price/v3';
 
-// Strict Quality & Cooldown Thresholds
-const GLOBAL_COOLDOWN_MS = 30 * 60 * 1000;      // 30-minute cooldown after each alert
-const MOMENTUM_WINDOW_MS = 3 * 60 * 1000;       // 3-minute sliding window
-const PREFILTER_MIN_BUY_TXS = 25;               // Minimum buys in 3m before calling getTransaction
-const MIN_EXACT_BUY_VOLUME_SOL = 80;            // Minimum verified buy volume (> 80 SOL)
-const MIN_UNIQUE_BUYERS = 25;                   // Minimum distinct buyer wallets (>= 25)
-const MAX_TOP10_PERCENT = 25;                   // Strict Top 10 holders limit (< 25%)
-const MAX_TOKEN_AGE_MINUTES = 45;               // Max token age to evaluate
-const TOKEN_INSPECTION_COOLDOWN_MS = 25 * 1000; // Wait 25s before re-inspecting same token
+// Sniper Economy Filter Thresholds
+const MOMENTUM_WINDOW_MS = 3 * 60 * 1000;        // 3-minute window
+const PREFILTER_MIN_BUY_TXS = 15;                // Trigger getTransaction at >= 15 buys in 3m
+const MIN_EXACT_BUY_VOLUME_SOL = 18;             // Verified volume > 18 SOL
+const MIN_UNIQUE_BUYERS = 15;                    // Unique buyers >= 15 wallets
+const MAX_TOP10_PERCENT = 25;                    // Top 10 holders <= 25%
+const MAX_TOKEN_AGE_MINUTES = 45;                // Max token age to consider
 
-// Multiplier Tracker Settings (Free Jupiter API)
+// Sleep & Cycle Limits (Strict Helius Credit Saving)
+const HARD_PAUSE_DURATION_MS = 20 * 60 * 1000;   // 20 minutes hard sleep after an alert
+const CYCLE_REST_DURATION_MS = 5 * 60 * 1000;    // 5 minutes rest after 10 failed checks
+const MAX_CYCLE_CHECKS = 10;                     // Max 10 candidate coins inspected per cycle
+
+// Multiplier Tracker Settings (100% Free Jupiter API)
 const MULTIPLIER_LEVELS = [1.5, 2, 3, 5, 8, 10, 15, 20, 50];
 const MULTIPLIER_CHECK_INTERVAL_MS = 30 * 1000;
 const MULTIPLIER_TRACK_DURATION_MS = 3 * 60 * 60 * 1000; // 3 hours
@@ -44,14 +47,14 @@ const JUPITER_BATCH_SIZE = 50;
 const HELIUS_MAX_RPS = 4;
 const HELIUS_MIN_INTERVAL_MS = 260;
 
-// Memory & Subscription Limits
+// Memory & Reconnect Settings
 const RECONNECT_DELAY_MS = 5000;
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 const SUB_PRUNE_INTERVAL_MS = 2 * 60 * 1000;
 const MAX_TOKEN_RETENTION_MS = 60 * 60 * 1000;
 const MAX_HELIUS_SUBSCRIPTIONS = 900;
 
-// Solana Program IDs & Event Discriminators
+// Solana Program IDs & Anchor Event Discriminators
 const PUMP_PROGRAM_ID = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P';
 const PUMPSWAP_PROGRAM_ID = 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA';
 const RAYDIUM_V4_PROGRAM_ID = '675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8';
@@ -78,14 +81,18 @@ const KNOWN_LP_AUTHORITIES = new Set([
   '39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg',
 ]);
 
-// In-Memory State
-const tokens = new Map();        // mint -> token state
-const alertedTokens = new Set(); // Prevents duplicate alerts per token
-const trackedTokens = new Map(); // mint -> { messageId, symbol, initialMC, alertTime, lastMultiplier }
+// In-Memory Stores & State
+const tokens = new Map();
+const alertedTokens = new Set();
+const trackedTokens = new Map();      // Multiplier tracker (active even when sleeping)
+const cycleCheckedMints = new Set();  // Up to 10 candidate coins per cycle
 
-let lastGlobalAlertTime = 0;     // Timestamp of last Telegram alert
-let cooldownExpiryTimer = null;
-let isInspectingToken = false;   // Global lock: inspect at most 1 token at a time
+let isSleeping = false;
+let sleepUntil = 0;
+let sleepReason = 'none';             // 'alert_pause_20m' | 'cycle_rest_5m' | 'none'
+let sleepTimer = null;
+
+let isInspectingToken = false;
 let isCheckingMultipliers = false;
 
 // Helius RPC Queue State
@@ -122,13 +129,9 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isInGlobalCooldown() {
-  return lastGlobalAlertTime > 0 && Date.now() - lastGlobalAlertTime < GLOBAL_COOLDOWN_MS;
-}
-
-function getCooldownRemainingMinutes() {
-  if (!isInGlobalCooldown()) return 0;
-  return ((GLOBAL_COOLDOWN_MS - (Date.now() - lastGlobalAlertTime)) / 60000).toFixed(1);
+function getSleepRemainingMinutes() {
+  if (!isSleeping || sleepUntil <= Date.now()) return 0;
+  return Number(((sleepUntil - Date.now()) / 60000).toFixed(1));
 }
 
 function encodeBase58(buffer) {
@@ -223,11 +226,12 @@ function sendHeliusWsPayload(payload) {
 }
 
 // ==========================================
-// 3. Helius WebSocket Subscription & Cooldown Control
+// 3. Sleep Control & Helius Subscription Management
 // ==========================================
 function subscribeMintOnHelius(mint) {
   try {
-    if (!mint || alertedTokens.has(mint) || isInGlobalCooldown()) return;
+    if (isSleeping || !mint || alertedTokens.has(mint)) return;
+    if (cycleCheckedMints.has(mint) || cycleCheckedMints.size >= MAX_CYCLE_CHECKS) return;
     if (mintToSubId.has(mint)) return;
 
     if (mintToSubId.size >= MAX_HELIUS_SUBSCRIPTIONS) {
@@ -281,7 +285,9 @@ function unsubscribeAllFromHelius() {
       unsubscribeMintOnHelius(mint);
     }
     pendingSubRequests.clear();
-    console.log(`🧊 Unsubscribed ${activeMints.length} Helius streams for 30m credit-saving cooldown`);
+    if (activeMints.length > 0) {
+      console.log(`🧊 Unsubscribed ${activeMints.length} Helius streams to save credits.`);
+    }
   } catch (err) {
     console.error('⚠️ Error in unsubscribeAllFromHelius:', err.message);
   }
@@ -298,12 +304,17 @@ function evictOldestSubscription() {
   }
 }
 
-function activateGlobalCooldown() {
+function enterSleepMode(durationMs, reason) {
   try {
-    lastGlobalAlertTime = Date.now();
+    if (isSleeping) return;
+
+    isSleeping = true;
+    sleepUntil = Date.now() + durationMs;
+    sleepReason = reason;
+
     unsubscribeAllFromHelius();
 
-    // Cancel any queued RPC calls for other tokens to save credits immediately
+    // Cancel any queued Helius RPC calls immediately
     while (rpcQueue.length > 0) {
       const item = rpcQueue.shift();
       if (item && typeof item.resolve === 'function') {
@@ -311,20 +322,31 @@ function activateGlobalCooldown() {
       }
     }
 
-    // Clear discovered tokens buffer during cooldown so we start fresh after 30 minutes
     tokens.clear();
 
-    if (cooldownExpiryTimer) {
-      clearTimeout(cooldownExpiryTimer);
+    if (sleepTimer) {
+      clearTimeout(sleepTimer);
     }
-    cooldownExpiryTimer = setTimeout(() => {
-      cooldownExpiryTimer = null;
-      console.log('🔥 30-minute cooldown ended. Resuming token discovery and monitoring...');
-    }, GLOBAL_COOLDOWN_MS);
 
-    console.log('⏸️ Global 30-minute cooldown activated. Zero Helius credits will be consumed until cooldown ends.');
+    const minutes = Math.round(durationMs / 60000);
+    console.log(
+      `😴 Sleep mode activated (${reason}) for ${minutes} minutes. Zero Helius RPC/WS credits will be used. Multiplier tracker remains active.`
+    );
+
+    sleepTimer = setTimeout(() => {
+      try {
+        isSleeping = false;
+        sleepUntil = 0;
+        sleepReason = 'none';
+        sleepTimer = null;
+        cycleCheckedMints.clear();
+        console.log('🔥 Bot woke up! Starting a new search cycle (max 10 candidate checks).');
+      } catch (err) {
+        console.error('⚠️ Error waking up from sleep mode:', err.message);
+      }
+    }, durationMs);
   } catch (err) {
-    console.error('⚠️ Error in activateGlobalCooldown:', err.message);
+    console.error('⚠️ Error in enterSleepMode:', err.message);
   }
 }
 
@@ -431,6 +453,8 @@ async function fetchBatchTokenPricesUsd(mints) {
 // ==========================================
 async function executeHeliusRpc(method, params) {
   try {
+    if (isSleeping) return null;
+
     const response = await axios.post(
       HELIUS_RPC_URL,
       {
@@ -466,6 +490,12 @@ async function processRpcQueue() {
 
   try {
     while (rpcQueue.length > 0) {
+      if (isSleeping) {
+        const item = rpcQueue.shift();
+        if (item) item.resolve(null);
+        continue;
+      }
+
       const now = Date.now();
 
       while (recentRpcTimestamps.length > 0 && now - recentRpcTimestamps[0] >= 1000) {
@@ -496,7 +526,7 @@ async function processRpcQueue() {
       const item = rpcQueue.shift();
       if (!item) continue;
 
-      if (typeof item.shouldExecute === 'function' && !item.shouldExecute()) {
+      if (isSleeping || (typeof item.shouldExecute === 'function' && !item.shouldExecute())) {
         item.resolve(null);
         continue;
       }
@@ -524,7 +554,7 @@ function heliusRpcCall(method, params, options = {}) {
 
   return new Promise((resolve) => {
     try {
-      if (isInGlobalCooldown()) {
+      if (isSleeping) {
         resolve(null);
         return;
       }
@@ -545,7 +575,7 @@ function heliusRpcCall(method, params, options = {}) {
 }
 
 // ==========================================
-// 6. Transaction Verification & Holder Security Analysis
+// 6. Transaction Inspection & Holder Security Analysis
 // ==========================================
 function matchEventDiscriminator(buf, targetDisc) {
   try {
@@ -565,7 +595,6 @@ function matchEventDiscriminator(buf, targetDisc) {
   }
 }
 
-// Zero-RPC log classification: counts buy transactions and detects dev sells / live MC
 function classifyLogNotification(logs, expectedMint, token) {
   let isBuySignal = false;
 
@@ -575,15 +604,11 @@ function classifyLogNotification(logs, expectedMint, token) {
     for (const line of logs) {
       if (typeof line !== 'string') continue;
 
-      // Detect Raydium swap invocations (verified later via getTransaction only if >= 25 buys)
       if (
         line.includes(RAYDIUM_V4_PROGRAM_ID) ||
         line.includes(RAYDIUM_CPMM_PROGRAM_ID)
       ) {
-        if (
-          line.includes('Instruction: Swap') ||
-          line.includes('ray_log')
-        ) {
+        if (line.includes('Instruction: Swap') || line.includes('ray_log')) {
           isBuySignal = true;
         }
       }
@@ -638,7 +663,7 @@ function classifyLogNotification(logs, expectedMint, token) {
         continue;
       }
 
-      // 3) PumpSwap SellEvent (ignored for buy counting)
+      // 3) PumpSwap SellEvent
       const psSellOffset = matchEventDiscriminator(buf, PUMPSWAP_SELL_EVENT_DISC);
       if (psSellOffset !== -1) {
         return false;
@@ -653,6 +678,8 @@ function classifyLogNotification(logs, expectedMint, token) {
 
 async function fetchAndParseTransaction(signature, token, timestamp) {
   try {
+    if (isSleeping) return null;
+
     if (token.inspectedTxs.has(signature)) {
       return token.inspectedTxs.get(signature);
     }
@@ -664,7 +691,7 @@ async function fetchAndParseTransaction(signature, token, timestamp) {
         { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0, commitment: 'confirmed' },
       ],
       {
-        shouldExecute: () => !isInGlobalCooldown() && !alertedTokens.has(token.mint),
+        shouldExecute: () => !isSleeping && !alertedTokens.has(token.mint),
       }
     );
 
@@ -742,6 +769,8 @@ async function fetchAndParseTransaction(signature, token, timestamp) {
 
 async function analyzeTopHolders(token) {
   try {
+    if (isSleeping) return null;
+
     const [largestResult, supplyResult] = await Promise.all([
       heliusRpcCall('getTokenLargestAccounts', [token.mint]),
       heliusRpcCall('getTokenSupply', [token.mint]),
@@ -861,7 +890,7 @@ async function sendTelegramAlert(data) {
       .join(' | ');
 
     const message = [
-      `🚨 <b>ULTRA-STRONG MOMENTUM ALERT: ${safeName} ($${safeSymbol})</b>`,
+      `🚨 <b>SNIPER ECONOMY ALERT: ${safeName} ($${safeSymbol})</b>`,
       `📌 <i>${stageBadge}</i>`,
       ``,
       `💰 <b>Buy Volume (Last 3m):</b> <code>${buyVolumeSol.toFixed(2)} SOL</code>`,
@@ -938,6 +967,7 @@ async function sendMultiplierReply(mint, tracker, multiplier, currentMC) {
   }
 }
 
+// Runs continuously even while sleeping (100% free Jupiter Price API)
 async function checkAllMultipliers() {
   if (isCheckingMultipliers) return;
   isCheckingMultipliers = true;
@@ -995,11 +1025,11 @@ function startMultiplierTracker() {
   setInterval(() => {
     checkAllMultipliers();
   }, MULTIPLIER_CHECK_INTERVAL_MS);
-  console.log('📈 Free multiplier tracker started (30s Jupiter batch interval)');
+  console.log('📈 Free multiplier tracker started (30s Jupiter batch interval, always active)');
 }
 
 // ==========================================
-// 8. Two-Stage Credit-Saving Filter Pipeline
+// 8. Sniper Economy Evaluation Pipeline (Max 10 Candidates / Cycle)
 // ==========================================
 function calculateMarketCapSol(token) {
   try {
@@ -1022,7 +1052,6 @@ async function resolveCurrentMarketCapUsd(token) {
       return mcSol * solPriceUsd;
     }
 
-    // Fallback to free Jupiter token price if reserves were not on Pump.fun/PumpSwap
     const pricesMap = await fetchBatchTokenPricesUsd([token.mint]);
     const tokenPriceUsd = pricesMap.get(token.mint);
     if (tokenPriceUsd > 0) {
@@ -1038,8 +1067,16 @@ async function evaluateTokenCandidate(token) {
   const mint = token?.mint;
   if (!mint) return;
 
-  // Strict Gate 1: Must not be in 30-minute cooldown or already inspecting another token
-  if (isInGlobalCooldown() || isInspectingToken || alertedTokens.has(mint)) return;
+  // Block any check during sleep, active inspection, or if already checked in this cycle
+  if (
+    isSleeping ||
+    isInspectingToken ||
+    alertedTokens.has(mint) ||
+    cycleCheckedMints.has(mint) ||
+    cycleCheckedMints.size >= MAX_CYCLE_CHECKS
+  ) {
+    return;
+  }
 
   const now = Date.now();
   const ageMinutes = (now - token.createdAt) / (60 * 1000);
@@ -1048,28 +1085,27 @@ async function evaluateTokenCandidate(token) {
     return;
   }
 
-  // Prune buy logs older than 3 minutes
   token.recentBuyTxs = token.recentBuyTxs.filter((tx) => now - tx.timestamp <= MOMENTUM_WINDOW_MS);
-
-  // Strict Gate 2: Must have >= 25 buy transactions in last 3 minutes BEFORE calling getTransaction
   if (token.recentBuyTxs.length < PREFILTER_MIN_BUY_TXS) return;
 
-  if (now - token.lastInspectionAt < TOKEN_INSPECTION_COOLDOWN_MS) return;
-
+  // Lock & count this candidate against the 10-check limit for the current cycle
   isInspectingToken = true;
-  token.lastInspectionAt = now;
+  cycleCheckedMints.add(mint);
+  unsubscribeMintOnHelius(mint);
+
+  const checkNumber = cycleCheckedMints.size;
+  let alertSent = false;
 
   try {
     console.log(
-      `🔍 Pre-filter passed for ${token.symbol} (${mint}): ${token.recentBuyTxs.length} buy logs in 3m. Inspecting via getTransaction...`
+      `🔍 [Check ${checkNumber}/${MAX_CYCLE_CHECKS}] Inspecting ${token.symbol} (${mint}) with ${token.recentBuyTxs.length} buy logs in 3m...`
     );
 
-    // Fetch & verify recent transactions via Rate-Limited Queue (<= 4 RPS), skipping already cached signatures
     const txResults = await Promise.all(
       token.recentBuyTxs.map((tx) => fetchAndParseTransaction(tx.signature, token, tx.timestamp))
     );
 
-    if (isInGlobalCooldown()) return;
+    if (isSleeping) return;
 
     const cutoff = Date.now() - MOMENTUM_WINDOW_MS;
     const validBuys = txResults.filter(
@@ -1081,26 +1117,25 @@ async function evaluateTokenCandidate(token) {
 
     if (exactBuyVolumeSol <= MIN_EXACT_BUY_VOLUME_SOL || uniqueBuyers.size < MIN_UNIQUE_BUYERS) {
       console.log(
-        `⏭️ Filtered out ${token.symbol} (${mint}): Verified Volume = ${exactBuyVolumeSol.toFixed(2)} SOL (req > ${MIN_EXACT_BUY_VOLUME_SOL}), Unique Buyers = ${uniqueBuyers.size} (req >= ${MIN_UNIQUE_BUYERS})`
+        `⏭️ [Check ${checkNumber}/${MAX_CYCLE_CHECKS}] Rejected ${token.symbol} (${mint}): Volume = ${exactBuyVolumeSol.toFixed(2)} SOL (req > ${MIN_EXACT_BUY_VOLUME_SOL}), Buyers = ${uniqueBuyers.size} (req >= ${MIN_UNIQUE_BUYERS})`
       );
       return;
     }
 
-    // Only check Top 10 Holders AFTER passing the 80 SOL & 25 Unique Buyers checks
     const holderAnalysis = await analyzeTopHolders(token);
     if (!holderAnalysis) {
-      console.log(`⚠️ Skipped ${token.symbol} (${mint}): Unable to fetch top holders data`);
+      console.log(`⚠️ [Check ${checkNumber}/${MAX_CYCLE_CHECKS}] Skipped ${token.symbol} (${mint}): Unable to fetch top holders data`);
       return;
     }
 
-    if (holderAnalysis.top10Percent >= MAX_TOP10_PERCENT) {
+    if (holderAnalysis.top10Percent > MAX_TOP10_PERCENT) {
       console.log(
-        `🚫 Security rejected ${token.symbol} (${mint}): Top 10 = ${holderAnalysis.top10Percent.toFixed(2)}% (must be < ${MAX_TOP10_PERCENT}%)`
+        `🚫 [Check ${checkNumber}/${MAX_CYCLE_CHECKS}] Security rejected ${token.symbol} (${mint}): Top 10 = ${holderAnalysis.top10Percent.toFixed(2)}% (max ${MAX_TOP10_PERCENT}%)`
       );
       return;
     }
 
-    if (isInGlobalCooldown() || alertedTokens.has(mint)) return;
+    if (isSleeping || alertedTokens.has(mint)) return;
 
     const marketCapUsd = await resolveCurrentMarketCapUsd(token);
     const currentAgeMinutes = (Date.now() - token.createdAt) / (60 * 1000);
@@ -1116,6 +1151,7 @@ async function evaluateTokenCandidate(token) {
     });
 
     if (messageId) {
+      alertSent = true;
       alertedTokens.add(mint);
 
       if (marketCapUsd > 0) {
@@ -1128,13 +1164,19 @@ async function evaluateTokenCandidate(token) {
         });
       }
 
-      // Immediately enter 30-minute cooldown & stop all Helius monitoring
-      activateGlobalCooldown();
+      // Hard Pause: Stop everything for 20 minutes after sending an alert
+      enterSleepMode(HARD_PAUSE_DURATION_MS, 'alert_pause_20m');
     }
   } catch (err) {
     console.error(`⚠️ Error in evaluateTokenCandidate (${mint}):`, err.message);
   } finally {
     isInspectingToken = false;
+
+    // If all 10 candidates in this cycle failed to qualify, rest for 5 minutes
+    if (!alertSent && !isSleeping && cycleCheckedMints.size >= MAX_CYCLE_CHECKS) {
+      console.log(`🛑 Reached max ${MAX_CYCLE_CHECKS} candidate checks with no qualifying token.`);
+      enterSleepMode(CYCLE_REST_DURATION_MS, 'cycle_rest_5m');
+    }
   }
 }
 
@@ -1143,10 +1185,10 @@ async function evaluateTokenCandidate(token) {
 // ==========================================
 function handleTokenCreate(data) {
   try {
-    if (isInGlobalCooldown()) return;
+    if (isSleeping || cycleCheckedMints.size >= MAX_CYCLE_CHECKS) return;
 
     const mint = data.mint;
-    if (!mint || alertedTokens.has(mint)) return;
+    if (!mint || alertedTokens.has(mint) || cycleCheckedMints.has(mint)) return;
 
     const now = Date.now();
     if (!tokens.has(mint)) {
@@ -1166,7 +1208,6 @@ function handleTokenCreate(data) {
         recentBuyTxs: [],
         seenSignatures: new Set(),
         inspectedTxs: new Map(),
-        lastInspectionAt: 0,
       };
 
       const initialSol = Number(data.solAmount) || 0;
@@ -1188,10 +1229,10 @@ function handleTokenCreate(data) {
 
 function handleTokenMigration(data) {
   try {
-    if (isInGlobalCooldown()) return;
+    if (isSleeping || cycleCheckedMints.size >= MAX_CYCLE_CHECKS) return;
 
     const mint = data.mint;
-    if (!mint || alertedTokens.has(mint)) return;
+    if (!mint || alertedTokens.has(mint) || cycleCheckedMints.has(mint)) return;
 
     const now = Date.now();
     const poolName = data.pool || 'PumpSwap/Raydium';
@@ -1220,7 +1261,6 @@ function handleTokenMigration(data) {
         recentBuyTxs: [],
         seenSignatures: new Set(),
         inspectedTxs: new Map(),
-        lastInspectionAt: 0,
       });
 
       subscribeMintOnHelius(mint);
@@ -1243,7 +1283,7 @@ function handlePumpPortalMessage(rawMessage) {
       return;
     }
 
-    if (isInGlobalCooldown()) return;
+    if (isSleeping) return;
 
     if (data.txType === 'create') {
       handleTokenCreate(data);
@@ -1267,8 +1307,7 @@ function handleHeliusMessage(rawMessage) {
       pendingSubRequests.delete(msg.id);
 
       if (typeof msg.result === 'number') {
-        if (isInGlobalCooldown()) {
-          // Immediately unsubscribe if cooldown started while subscription was pending
+        if (isSleeping) {
           sendHeliusWsPayload({
             jsonrpc: '2.0',
             id: rpcReqId++,
@@ -1291,7 +1330,13 @@ function handleHeliusMessage(rawMessage) {
       if (!mint) return;
 
       const token = tokens.get(mint);
-      if (!token || alertedTokens.has(mint) || isInGlobalCooldown()) {
+      if (
+        !token ||
+        isSleeping ||
+        alertedTokens.has(mint) ||
+        cycleCheckedMints.has(mint) ||
+        cycleCheckedMints.size >= MAX_CYCLE_CHECKS
+      ) {
         unsubscribeMintOnHelius(mint);
         return;
       }
@@ -1435,10 +1480,14 @@ function connectHeliusWs() {
       try {
         console.log('🟢 Connected successfully to Helius WebSocket');
 
-        if (!isInGlobalCooldown()) {
+        if (!isSleeping && cycleCheckedMints.size < MAX_CYCLE_CHECKS) {
           const now = Date.now();
           for (const [mint, token] of tokens.entries()) {
-            if (!alertedTokens.has(mint) && (now - token.createdAt) / 60000 < MAX_TOKEN_AGE_MINUTES) {
+            if (
+              !alertedTokens.has(mint) &&
+              !cycleCheckedMints.has(mint) &&
+              (now - token.createdAt) / 60000 < MAX_TOKEN_AGE_MINUTES
+            ) {
               subscribeMintOnHelius(mint);
             }
           }
@@ -1484,7 +1533,7 @@ function connectHeliusWs() {
 function startMemoryCleanup() {
   setInterval(() => {
     try {
-      if (isInGlobalCooldown()) {
+      if (isSleeping) {
         if (mintToSubId.size > 0) unsubscribeAllFromHelius();
         return;
       }
@@ -1492,7 +1541,12 @@ function startMemoryCleanup() {
       const now = Date.now();
       for (const mint of mintToSubId.keys()) {
         const token = tokens.get(mint);
-        if (!token || alertedTokens.has(mint) || (now - token.createdAt) / 60000 >= MAX_TOKEN_AGE_MINUTES) {
+        if (
+          !token ||
+          alertedTokens.has(mint) ||
+          cycleCheckedMints.has(mint) ||
+          (now - token.createdAt) / 60000 >= MAX_TOKEN_AGE_MINUTES
+        ) {
           unsubscribeMintOnHelius(mint);
         }
       }
@@ -1514,12 +1568,12 @@ function startMemoryCleanup() {
         }
       }
 
-      const cooldownStatus = isInGlobalCooldown()
-        ? `Cooldown (${getCooldownRemainingMinutes()}m left)`
-        : 'Active Hunting';
+      const statusLabel = isSleeping
+        ? `Sleeping (${sleepReason}, ${getSleepRemainingMinutes()}m left)`
+        : `Hunting (Checks: ${cycleCheckedMints.size}/${MAX_CYCLE_CHECKS})`;
 
       console.log(
-        `🧹 Memory cleanup [${cooldownStatus}]: Removed ${deletedCount} expired | Discovered: ${tokens.size} | Multiplier Tracked: ${trackedTokens.size} | Helius Subs: ${mintToSubId.size} | RPC Queue: ${rpcQueue.length} | Alerts Sent: ${alertedTokens.size}`
+        `🧹 Memory cleanup [${statusLabel}]: Removed ${deletedCount} expired | Discovered: ${tokens.size} | Multiplier Tracked: ${trackedTokens.size} | Helius Subs: ${mintToSubId.size} | RPC Queue: ${rpcQueue.length} | Alerts Sent: ${alertedTokens.size}`
       );
     } catch (err) {
       console.error('⚠️ Error in memory cleanup:', err.message);
@@ -1544,8 +1598,11 @@ try {
     res.end(
       JSON.stringify({
         status: 'ok',
-        mode: isInGlobalCooldown() ? 'cooldown' : 'hunting',
-        cooldownRemainingMinutes: Number(getCooldownRemainingMinutes()),
+        isSleeping,
+        sleepReason,
+        sleepRemainingMinutes: getSleepRemainingMinutes(),
+        cycleChecksUsed: cycleCheckedMints.size,
+        maxCycleChecks: MAX_CYCLE_CHECKS,
         discoveredTokens: tokens.size,
         trackedMultipliers: trackedTokens.size,
         activeHeliusSubscriptions: mintToSubId.size,
@@ -1568,7 +1625,7 @@ try {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting ultra-economy Solana sniper bot (1 top token / 30m)...');
+    console.log('🚀 Starting Sniper Economy bot (Max 10 checks/cycle | 20m hard pause after alert)...');
     await getSolPriceUsd();
     startMemoryCleanup();
     startMultiplierTracker();
