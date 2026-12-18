@@ -842,7 +842,7 @@ async function fetchAndParseTransaction(signature, token, timestamp) {
       'getTransaction',
       [
         signature,
-        { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0, commitment: 'confirmed' },
+        { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, commitment: 'confirmed' },
       ],
       {
         shouldExecute: () => !isSleeping && !alertedTokens.has(token.mint),
@@ -1245,7 +1245,7 @@ async function evaluateTokenCandidate(token) {
   // Save Helius credits: check known direct SOL liquidity BEFORE calling RPC
   const directLiqSol = getDirectPoolLiquiditySol(token);
   if (directLiqSol !== null) {
-    if (directLiqSol < MIN_LIQUIDITY_SOL) return; // Wait until curve hits >= 6 SOL
+    if (directLiqSol < MIN_LIQUIDITY_SOL) return;
     if (directLiqSol > MAX_LIQUIDITY_SOL) {
       unsubscribeMintOnHelius(mint);
       return;
