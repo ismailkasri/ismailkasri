@@ -765,7 +765,7 @@ async function sendTelegramAlert({ candidate, security, holders, dev }) {
     const buyRatioPct = (candidate.buysH1 / totalTxs) * 100;
 
     const message = [
-      `🟣🚨 <b>SOLANA HELIUS ALPHA ALERT!</b> 🚨🟣`,
+      `🟣🚨 <b>SOLANA ALPHA ALERT!</b> 🚨🟣`,
       `🏆 <b>${safeName} ($${safeSymbol})</b>`,
       ``,
       `💎 <b>MC:</b> <code>${formatUsd(candidate.marketCapUsd)}</code> | ⏱ <b>Age:</b> <code>${candidate.ageMinutes.toFixed(1)}m</code> | 🛡 <b>LP:</b> <code>${formatUsd(candidate.liquidityUsd)} ${escapeHtml(security.lpStatusLabel)}</code>`,
