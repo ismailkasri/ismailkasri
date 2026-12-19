@@ -20,7 +20,7 @@ if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || !HELIUS_API_KEY) {
 }
 
 const PORT = process.env.PORT || 10000;
-const BROWSER_USER_AGENT = 'Mozilla/5.0';
+const DEXSCREENER_USER_AGENT = 'Mozilla/5.0 (Solana-Helius-Bot)';
 const HELIUS_RPC_URL = `https://mainnet.helius-rpc.com/?api-key=${HELIUS_API_KEY}`;
 
 // Free Discovery & Security APIs
@@ -30,7 +30,7 @@ const DEXSCREENER_TOKENS_URL = 'https://api.dexscreener.com/latest/dex/tokens';
 const RUGCHECK_BASE_URL = 'https://api.rugcheck.xyz/v1/tokens';
 
 // Gate 1: Golden Filter (Age 14m - 28m)
-const DISCOVERY_INTERVAL_MS = 45 * 1000;          // Scan DexScreener every 45s
+const DISCOVERY_INTERVAL_MS = 80 * 1000;          // 80s interval to prevent DexScreener 429
 const GATE1_MIN_AGE_MINUTES = 14;                 // Min age: 14 minutes
 const GATE1_MAX_AGE_MINUTES = 28;                 // Max age: 28 minutes
 const GATE1_MIN_H1_BUYS = 150;                    // >= 150 buys in 1h
@@ -44,21 +44,24 @@ const MAX_TOP10_PERCENT = 22;                     // Top 10 <= 22%
 const MAX_TOP1_PERCENT = 3.5;                     // Top 1 whale <= 3.5%
 const MAX_DEV_HOLDING_PERCENT = 1;                // Dev sold or holds < 1%
 
+// DexScreener Anti-429 Guard
+const DEX_MIN_CALL_SPACING_MS = 2000;
+const DEX_429_COOLDOWN_MS = 90 * 1000;
+const DEXSCREENER_MAX_BATCH = 30;                 // Max 30 addresses in 1 single HTTP request
+
 // Hard Sleep & Cache Settings
 const HARD_PAUSE_DURATION_MS = 15 * 60 * 1000;    // 15-minute hard sleep after sending alert
 const REJECT_COOLDOWN_MS = 15 * 60 * 1000;        // Avoid re-checking failed coins for 15m
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
-const DEX_429_COOLDOWN_MS = 60 * 1000;
 
 // Helius RPC Rate Limiter (Max 4 RPS)
 const HELIUS_MAX_RPS = 4;
 const HELIUS_MIN_INTERVAL_MS = 260;
 
-// Multiplier Tracker Settings (45s via DexScreener)
+// Multiplier Tracker Settings (80s via DexScreener)
 const MULTIPLIER_LEVELS = [1.5, 2, 3, 5, 8, 10, 15, 20, 50];
-const MULTIPLIER_CHECK_INTERVAL_MS = 45 * 1000;
+const MULTIPLIER_CHECK_INTERVAL_MS = 80 * 1000;
 const MULTIPLIER_TRACK_DURATION_MS = 3 * 60 * 60 * 1000; // 3 hours
-const DEXSCREENER_BATCH_SIZE = 30;
 
 // Known Program & Authority Addresses (to Exclude from Whale / Dev Checks)
 const PUMP_PROGRAM_ID = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P';
@@ -95,7 +98,11 @@ let sleepTimer = null;
 
 let isScanningDexScreener = false;
 let isCheckingMultipliers = false;
+
+// DexScreener Serialized Pacing & 429 Guard
+let lastDexCallAt = 0;
 let dexRateLimitUntil = 0;
+let dexRequestLock = Promise.resolve();
 
 // Helius RPC Queue State
 const rpcQueue = [];
@@ -323,51 +330,71 @@ function heliusRpcCall(method, params) {
 }
 
 // ==========================================
-// 5. DexScreener Discovery & Pair Details (Zero Helius Credits)
+// 5. DexScreener Single-Batch Discovery & Anti-429 Guard
 // ==========================================
-async function dexScreenerGet(url) {
-  try {
-    const now = Date.now();
-    if (now < dexRateLimitUntil) {
-      const waitSec = Math.ceil((dexRateLimitUntil - now) / 1000);
-      console.log(`⏳ Skipping DexScreener call (429 cooldown: ${waitSec}s left)`);
+function dexScreenerGet(url) {
+  const run = async () => {
+    try {
+      const now = Date.now();
+      if (now < dexRateLimitUntil) {
+        const waitSec = Math.ceil((dexRateLimitUntil - now) / 1000);
+        console.log(`⏳ Skipping DexScreener call (429 cooldown: ${waitSec}s left)`);
+        return null;
+      }
+
+      const elapsed = now - lastDexCallAt;
+      if (elapsed < DEX_MIN_CALL_SPACING_MS) {
+        await sleep(DEX_MIN_CALL_SPACING_MS - elapsed);
+      }
+
+      if (Date.now() < dexRateLimitUntil) {
+        return null;
+      }
+
+      lastDexCallAt = Date.now();
+      const response = await axios.get(url, {
+        headers: {
+          'User-Agent': DEXSCREENER_USER_AGENT,
+          Accept: 'application/json',
+        },
+        timeout: 8000,
+      });
+
+      return response.data;
+    } catch (err) {
+      if (err.response?.status === 429) {
+        dexRateLimitUntil = Date.now() + DEX_429_COOLDOWN_MS;
+        console.warn(
+          `⚠️ DexScreener 429 Too Many Requests. Cooling down for ${DEX_429_COOLDOWN_MS / 1000}s...`
+        );
+      } else {
+        console.error('⚠️ DexScreener request failed:', err.message);
+      }
       return null;
     }
+  };
 
-    const res = await axios.get(url, {
-      headers: {
-        'User-Agent': BROWSER_USER_AGENT,
-        Accept: 'application/json',
-      },
-      timeout: 8000,
-    });
-
-    return res.data;
-  } catch (err) {
-    if (err.response?.status === 429) {
-      dexRateLimitUntil = Date.now() + DEX_429_COOLDOWN_MS;
-      console.warn(`⚠️ DexScreener 429 Too Many Requests. Cooling down for ${DEX_429_COOLDOWN_MS / 1000}s...`);
-    } else {
-      console.error('⚠️ DexScreener request failed:', err.message);
-    }
-    return null;
-  }
+  const next = dexRequestLock.then(run, run);
+  dexRequestLock = next.catch(() => null);
+  return next;
 }
 
 async function fetchLatestSolanaCandidateMints() {
   const mints = new Set();
   try {
-    const [boostsData, profilesData] = await Promise.all([
-      dexScreenerGet(DEXSCREENER_BOOSTS_URL),
-      dexScreenerGet(DEXSCREENER_PROFILES_URL),
-    ]);
+    const boostsData = await dexScreenerGet(DEXSCREENER_BOOSTS_URL);
+    const profilesData = await dexScreenerGet(DEXSCREENER_PROFILES_URL);
 
+    const now = Date.now();
     const addSolanaMints = (list) => {
       if (!Array.isArray(list)) return;
       for (const item of list) {
-        if (String(item?.chainId || '').toLowerCase() === 'solana' && item?.tokenAddress) {
-          mints.add(String(item.tokenAddress).trim());
-        }
+        if (String(item?.chainId || '').toLowerCase() !== 'solana' || !item?.tokenAddress) continue;
+        const mint = String(item.tokenAddress).trim();
+        if (alertedTokens.has(mint)) continue;
+        const rejectedAt = rejectedTokensCache.get(mint);
+        if (rejectedAt && now - rejectedAt < REJECT_COOLDOWN_MS) continue;
+        mints.add(mint);
       }
     };
 
@@ -376,55 +403,50 @@ async function fetchLatestSolanaCandidateMints() {
   } catch (err) {
     console.error('⚠️ Error in fetchLatestSolanaCandidateMints:', err.message);
   }
-  return [...mints];
+  return [...mints].slice(0, DEXSCREENER_MAX_BATCH);
 }
 
+// Single HTTP request for up to 30 Solana mints (NO loop)
 async function fetchSolanaPairsBatch(mints) {
   const bestPairsByMint = new Map();
   try {
     if (!Array.isArray(mints) || mints.length === 0) return bestPairsByMint;
 
-    const uniqueMints = [...new Set(mints)];
+    const batch = [...new Set(mints.filter(Boolean))].slice(0, DEXSCREENER_MAX_BATCH);
+    if (batch.length === 0) return bestPairsByMint;
 
-    for (let i = 0; i < uniqueMints.length; i += DEXSCREENER_BATCH_SIZE) {
-      const chunk = uniqueMints.slice(i, i + DEXSCREENER_BATCH_SIZE);
-      const data = await dexScreenerGet(`${DEXSCREENER_TOKENS_URL}/${chunk.join(',')}`);
-      const pairs = data?.pairs;
-      if (!Array.isArray(pairs)) continue;
+    const data = await dexScreenerGet(`${DEXSCREENER_TOKENS_URL}/${batch.join(',')}`);
+    const pairs = data?.pairs;
+    if (!Array.isArray(pairs)) return bestPairsByMint;
 
-      for (const pair of pairs) {
-        if (String(pair?.chainId || '').toLowerCase() !== 'solana') continue;
-        const mint = pair?.baseToken?.address;
-        if (!mint) continue;
+    for (const pair of pairs) {
+      if (String(pair?.chainId || '').toLowerCase() !== 'solana') continue;
+      const mint = pair?.baseToken?.address;
+      if (!mint) continue;
 
-        const liquidityUsd = Number(pair?.liquidity?.usd) || 0;
-        const volumeH1 = Number(pair?.volume?.h1) || 0;
-        const existing = bestPairsByMint.get(mint);
+      const liquidityUsd = Number(pair?.liquidity?.usd) || 0;
+      const volumeH1 = Number(pair?.volume?.h1) || 0;
+      const existing = bestPairsByMint.get(mint);
 
-        if (
-          !existing ||
-          liquidityUsd > existing.liquidityUsd ||
-          (liquidityUsd === existing.liquidityUsd && volumeH1 > existing.volumeH1)
-        ) {
-          bestPairsByMint.set(mint, {
-            mint,
-            pairAddress: pair.pairAddress || '',
-            dexId: String(pair.dexId || '').toLowerCase(),
-            name: pair?.baseToken?.name || 'Unknown Token',
-            symbol: pair?.baseToken?.symbol || 'UNKNOWN',
-            priceUsd: Number(pair.priceUsd) || 0,
-            marketCapUsd: Number(pair.marketCap) || Number(pair.fdv) || 0,
-            liquidityUsd,
-            volumeH1,
-            buysH1: Number(pair?.txns?.h1?.buys) || 0,
-            sellsH1: Number(pair?.txns?.h1?.sells) || 0,
-            pairCreatedAt: Number(pair.pairCreatedAt) || 0,
-          });
-        }
-      }
-
-      if (i + DEXSCREENER_BATCH_SIZE < uniqueMints.length) {
-        await sleep(300);
+      if (
+        !existing ||
+        liquidityUsd > existing.liquidityUsd ||
+        (liquidityUsd === existing.liquidityUsd && volumeH1 > existing.volumeH1)
+      ) {
+        bestPairsByMint.set(mint, {
+          mint,
+          pairAddress: pair.pairAddress || '',
+          dexId: String(pair.dexId || '').toLowerCase(),
+          name: pair?.baseToken?.name || 'Unknown Token',
+          symbol: pair?.baseToken?.symbol || 'UNKNOWN',
+          priceUsd: Number(pair.priceUsd) || 0,
+          marketCapUsd: Number(pair.marketCap) || Number(pair.fdv) || 0,
+          liquidityUsd,
+          volumeH1,
+          buysH1: Number(pair?.txns?.h1?.buys) || 0,
+          sellsH1: Number(pair?.txns?.h1?.sells) || 0,
+          pairCreatedAt: Number(pair.pairCreatedAt) || 0,
+        });
       }
     }
   } catch (err) {
@@ -445,7 +467,7 @@ async function analyzeRugCheckAndAuthorities(candidate) {
     const [summaryRes, mintAccountRes] = await Promise.all([
       axios
         .get(`${RUGCHECK_BASE_URL}/${mint}/report/summary`, {
-          headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' },
+          headers: { 'User-Agent': DEXSCREENER_USER_AGENT, Accept: 'application/json' },
           timeout: 8000,
         })
         .catch(() => null),
@@ -481,7 +503,7 @@ async function analyzeRugCheckAndAuthorities(candidate) {
     if (!isOnPumpFunCurve || lpLockedPct === null) {
       try {
         const fullRes = await axios.get(`${RUGCHECK_BASE_URL}/${mint}/report`, {
-          headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' },
+          headers: { 'User-Agent': DEXSCREENER_USER_AGENT, Accept: 'application/json' },
           timeout: 8000,
         });
         const full = fullRes?.data || {};
@@ -697,7 +719,7 @@ async function analyzeDevWithHeliusDAS(mint, totalSupply, creatorFromRugCheck) {
 }
 
 // ==========================================
-// 7. Telegram Alert & 45s DexScreener Multiplier Tracker
+// 7. Telegram Alert & 80s DexScreener Multiplier Tracker
 // ==========================================
 async function sendTelegramAlert({ candidate, security, holders, dev }) {
   try {
@@ -783,7 +805,8 @@ async function sendMultiplierReply(mint, tracker, multiplier, currentMC) {
 }
 
 async function checkAllMultipliers() {
-  if (isCheckingMultipliers) return;
+  // Never contact DexScreener when there are no tracked tokens
+  if (trackedTokens.size === 0 || isCheckingMultipliers) return;
   isCheckingMultipliers = true;
 
   try {
@@ -799,7 +822,7 @@ async function checkAllMultipliers() {
       }
     }
 
-    if (activeMints.length === 0) return;
+    if (trackedTokens.size === 0 || activeMints.length === 0) return;
 
     const pairsMap = await fetchSolanaPairsBatch(activeMints);
     if (pairsMap.size === 0) return;
@@ -840,7 +863,7 @@ async function checkAllMultipliers() {
 }
 
 // ==========================================
-// 8. Golden Filter Scanner (Every 45s)
+// 8. Golden Filter Scanner (Every 80s)
 // ==========================================
 async function scanSolanaGoldenFilter() {
   if (isSleeping || isScanningDexScreener) return;
@@ -886,7 +909,6 @@ async function scanSolanaGoldenFilter() {
       return;
     }
 
-    // Prioritize strongest 1h volume candidates first
     goldenCandidates.sort((a, b) => b.volumeH1 - a.volumeH1);
     console.log(
       `🎯 Gate 1 Passed (${goldenCandidates.length} tokens in 14-28m Golden Window). Verifying via RugCheck & Helius...`
@@ -961,18 +983,20 @@ function startSchedulers() {
     scanSolanaGoldenFilter();
   }, 2000);
 
+  // Run Golden Filter scan every 80 seconds
   setInterval(() => {
     scanSolanaGoldenFilter();
   }, DISCOVERY_INTERVAL_MS);
 
+  // Stagger Multiplier Tracker by 40s and run every 80 seconds
   setTimeout(() => {
     checkAllMultipliers();
     setInterval(() => {
       checkAllMultipliers();
     }, MULTIPLIER_CHECK_INTERVAL_MS);
-  }, 22 * 1000);
+  }, 40 * 1000);
 
-  console.log('⏱️ Schedulers started: Solana Golden Filter (45s) & Multiplier Tracker (45s, staggered)');
+  console.log('⏱️ Schedulers started: Solana Golden Filter (80s) & Multiplier Tracker (80s, staggered by 40s)');
 }
 
 // ==========================================
@@ -1022,7 +1046,8 @@ try {
       JSON.stringify({
         status: 'ok',
         chain: 'Solana',
-        strategy: 'Helius Economy Golden Filter (14m-28m | >=150 buys | >$35K vol)',
+        strategy: 'Helius Economy Golden Filter (14m-28m | >=150 buys | >$35K vol | >=$7K liq)',
+        pollingIntervalSeconds: DISCOVERY_INTERVAL_MS / 1000,
         isSleeping,
         sleepRemainingMinutes: getSleepRemainingMinutes(),
         trackedMultipliers: trackedTokens.size,
@@ -1045,7 +1070,7 @@ try {
 // ==========================================
 function startBot() {
   try {
-    console.log('🚀 Starting Solana Helius Golden Filter Bot (14-28m | >=150 buys | >$35K vol | 15m sleep)...');
+    console.log('🚀 Starting Solana Helius Golden Filter Bot (80s polling | 14-28m | >=150 buys | >$35K vol | >=$7K liq | 15m sleep)...');
     startMemoryCleanup();
     startSchedulers();
   } catch (err) {
