@@ -33,9 +33,9 @@ const RUGCHECK_BASE_URL = 'https://api.rugcheck.xyz/v1/tokens';
 const DISCOVERY_INTERVAL_MS = 45 * 1000;          // Scan DexScreener every 45s
 const GATE1_MIN_AGE_MINUTES = 14;                 // Min age: 14 minutes
 const GATE1_MAX_AGE_MINUTES = 28;                 // Max age: 28 minutes
-const GATE1_MIN_H1_BUYS = 600;                    // >= 600 buys in 1h
-const GATE1_MIN_H1_VOLUME_USD = 60000;            // > $60,000 volume in 1h
-const GATE1_MIN_LIQUIDITY_USD = 10000;            // >= $10,000 liquidity (Raydium/PumpSwap/etc.)
+const GATE1_MIN_H1_BUYS = 150;                    // >= 150 buys in 1h
+const GATE1_MIN_H1_VOLUME_USD = 35000;            // > $35,000 volume in 1h
+const GATE1_MIN_LIQUIDITY_USD = 7000;             // >= $7,000 liquidity (Raydium/PumpSwap/etc.)
 const GATE1_MIN_PUMPFUN_LIQ_USD = 3500;           // >= $3,500 liquidity (Pump.fun curve)
 
 // Gate 2: Helius + RugCheck Strict Thresholds
@@ -630,7 +630,6 @@ async function analyzeDevWithHeliusDAS(mint, totalSupply, creatorFromRugCheck) {
   try {
     let devAddress = creatorFromRugCheck || null;
 
-    // 1. Use Helius DAS getAsset (only 1 credit!) to extract creator/authority if missing
     if (!devAddress) {
       const asset = await heliusRpcCall('getAsset', { id: mint });
       if (asset) {
@@ -659,7 +658,6 @@ async function analyzeDevWithHeliusDAS(mint, totalSupply, creatorFromRugCheck) {
       };
     }
 
-    // 2. Check dev current balance via getTokenAccountsByOwner (1 credit!)
     const devAccs = await heliusRpcCall('getTokenAccountsByOwner', [
       devAddress,
       { mint },
@@ -1024,7 +1022,7 @@ try {
       JSON.stringify({
         status: 'ok',
         chain: 'Solana',
-        strategy: 'Helius Economy Golden Filter (14m-28m | >=600 buys | >$60K vol)',
+        strategy: 'Helius Economy Golden Filter (14m-28m | >=150 buys | >$35K vol)',
         isSleeping,
         sleepRemainingMinutes: getSleepRemainingMinutes(),
         trackedMultipliers: trackedTokens.size,
@@ -1047,7 +1045,7 @@ try {
 // ==========================================
 function startBot() {
   try {
-    console.log('🚀 Starting Solana Helius Golden Filter Bot (14-28m | >=600 buys | >$60K vol | 15m sleep)...');
+    console.log('🚀 Starting Solana Helius Golden Filter Bot (14-28m | >=150 buys | >$35K vol | 15m sleep)...');
     startMemoryCleanup();
     startSchedulers();
   } catch (err) {
